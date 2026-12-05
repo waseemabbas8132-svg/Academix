@@ -11,7 +11,11 @@ from evaluation.dataset_audit import write_writer_disjoint_manifest
 from evaluation.similarity_checker import compare_answers
 from inference.evaluation_pipeline import EvaluationPipeline, EvaluationRequest
 from preprocessing.handwritten_ocr import OCRLine
-from preprocessing.text_extractor import DocumentRejected, extract_document
+from preprocessing.text_extractor import (
+    DocumentRejected,
+    extract_document,
+    extract_submission,
+)
 
 
 class _Recognizer:
@@ -20,6 +24,38 @@ class _Recognizer:
 
     def recognize(self, image: Image.Image) -> OCRLine:
         return OCRLine("recognized handwriting", 0.4)
+
+
+class _RecordingRecognizer:
+    model_name = "recording-test-ocr"
+    model_version = "test"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def recognize(self, image: Image.Image) -> OCRLine:
+        self.calls += 1
+        return OCRLine("recognized handwriting", 0.95)
+
+
+def _insert_scanned_page(
+    pdf: fitz.Document,
+    *,
+    watermark: str | None = None,
+    blank: bool = False,
+) -> None:
+    image = Image.new("RGB", (240, 100), "white")
+    if not blank:
+        draw = ImageDraw.Draw(image)
+        draw.line((20, 25, 220, 25), fill="black", width=4)
+        draw.line((20, 65, 200, 65), fill="black", width=4)
+    image_bytes = BytesIO()
+    image.save(image_bytes, format="PNG")
+
+    page = pdf.new_page()
+    page.insert_image(page.rect, stream=image_bytes.getvalue())
+    if watermark:
+        page.insert_text((60, page.rect.height - 20), watermark)
 
 
 class _Evaluator:
@@ -52,6 +88,26 @@ def test_handwritten_image_extraction_preserves_low_confidence_for_review() -> N
     assert result.warnings
 
 
+@pytest.mark.parametrize(
+    ("filename", "image_format"),
+    (("answer.jpg", "JPEG"), ("answer.jpeg", "JPEG"), ("answer.png", "PNG")),
+)
+def test_jpeg_and_png_upload_extensions_use_handwriting_ocr(
+    filename: str,
+    image_format: str,
+) -> None:
+    image = Image.new("RGB", (240, 100), "white")
+    ImageDraw.Draw(image).rectangle((20, 20, 200, 30), fill="black")
+    content = BytesIO()
+    image.save(content, format=image_format)
+
+    result = extract_document(filename, content.getvalue(), _Recognizer())
+
+    assert result.segments
+    assert all(segment.source == "handwritten_ocr" for segment in result.segments)
+    assert all(segment.page_number == 1 for segment in result.segments)
+
+
 def test_pipeline_does_not_invent_marks_without_rubric() -> None:
     pipeline = EvaluationPipeline(recognizer=_Recognizer(), evaluator=_Evaluator())
     request = EvaluationRequest(
@@ -67,6 +123,39 @@ def test_pipeline_does_not_invent_marks_without_rubric() -> None:
     assert result.suggested_total is None
     assert result.needs_review is True
     assert result.metadata["preliminary_only"] is True
+
+
+def test_ocr_resources_are_released_before_evaluator_runs() -> None:
+    events = []
+
+    class ClosingRecognizer:
+        def close(self):
+            events.append("ocr_released")
+
+    class ClosingEvaluator:
+        def evaluate(self, question, answer):
+            assert events == ["ocr_released"]
+            return _Evaluator().evaluate(question, answer)
+
+        def close(self):
+            events.append("evaluator_released")
+
+    pipeline = EvaluationPipeline(
+        recognizer=ClosingRecognizer(),
+        evaluator=ClosingEvaluator(),
+    )
+    request = EvaluationRequest(
+        submission_id="submission-1",
+        submission_text="1. supported response",
+        files=[],
+        questions=(QuestionInput("q1", "First question", 5),),
+        assignment_total_marks=5,
+    )
+
+    result = pipeline.evaluate(request)
+
+    assert result.suggested_total == 2
+    assert events == ["ocr_released", "evaluator_released"]
 
 
 def test_multi_question_segmentation_does_not_guess_unlabeled_answers() -> None:
@@ -192,6 +281,123 @@ def test_pdf_and_docx_text_extraction_preserve_pdf_page_numbers() -> None:
     assert docx_result.segments[0].source == "docx_text"
 
 
+def test_pdf_camscanner_and_page_metadata_do_not_suppress_ocr() -> None:
+    pdf = fitz.open()
+    _insert_scanned_page(pdf, watermark="CamScanner")
+    pdf[0].insert_text((60, 60), "Page 1 of 12")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+    recognizer = _RecordingRecognizer()
+
+    result = extract_document("camscanner.pdf", pdf_bytes, recognizer)
+
+    assert recognizer.calls > 0
+    assert result.segments
+    assert all(segment.page_number == 1 for segment in result.segments)
+    assert all(segment.source == "handwritten_ocr" for segment in result.segments)
+    assert "CamScanner" not in result.text
+    assert any("routed to OCR" in warning for warning in result.warnings)
+
+
+def test_scanned_pdf_page_with_embedded_handwriting_uses_ocr() -> None:
+    pdf = fitz.open()
+    _insert_scanned_page(pdf)
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+    recognizer = _RecordingRecognizer()
+
+    result = extract_document("handwritten.pdf", pdf_bytes, recognizer)
+
+    assert recognizer.calls > 0
+    assert result.text
+    assert all(segment.page_number == 1 for segment in result.segments)
+    assert all(segment.source == "handwritten_ocr" for segment in result.segments)
+
+
+def test_genuinely_digital_pdf_page_does_not_invoke_ocr() -> None:
+    class UnexpectedOCR:
+        def recognize(self, image: Image.Image) -> OCRLine:
+            raise AssertionError("Digital text pages must not invoke OCR.")
+
+    pdf = fitz.open()
+    page = pdf.new_page()
+    page.insert_text((72, 72), "A concise digital answer.")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    result = extract_document("digital.pdf", pdf_bytes, UnexpectedOCR())
+
+    assert result.text == "A concise digital answer."
+    assert result.segments[0].source == "pdf_text"
+    assert result.segments[0].page_number == 1
+
+
+def test_mixed_pdf_routes_each_page_and_preserves_page_numbers() -> None:
+    pdf = fitz.open()
+    digital_first = pdf.new_page()
+    digital_first.insert_text((72, 72), "Digital answer on page one.")
+    _insert_scanned_page(pdf, watermark="CamScanner")
+    digital_last = pdf.new_page()
+    digital_last.insert_text((72, 72), "Digital answer on page three.")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+    recognizer = _RecordingRecognizer()
+
+    result = extract_document("mixed-pages.pdf", pdf_bytes, recognizer)
+
+    assert recognizer.calls > 0
+    assert [segment.page_number for segment in result.segments] == sorted(
+        segment.page_number for segment in result.segments
+    )
+    assert {segment.page_number for segment in result.segments} == {1, 2, 3}
+    assert all(
+        segment.source == "handwritten_ocr"
+        for segment in result.segments
+        if segment.page_number == 2
+    )
+    page_one = next(segment for segment in result.segments if segment.page_number == 1)
+    page_three = next(segment for segment in result.segments if segment.page_number == 3)
+    assert page_one.source == "pdf_text"
+    assert page_one.text == "Digital answer on page one."
+    assert page_three.source == "pdf_text"
+    assert page_three.text == "Digital answer on page three."
+
+
+def test_empty_and_unreadable_pdf_pages_have_explicit_warnings() -> None:
+    pdf = fitz.open()
+    pdf.new_page()
+    _insert_scanned_page(pdf, blank=True)
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    result = extract_document("empty-pages.pdf", pdf_bytes, _RecordingRecognizer())
+
+    assert {segment.page_number for segment in result.segments} == {1, 2}
+    assert all(segment.needs_review for segment in result.segments)
+    assert any("Page 1 contains no meaningful text or visible content" in warning
+               for warning in result.warnings)
+    assert any("Page 2 has no readable OCR text" in warning
+               for warning in result.warnings)
+
+
+def test_multiple_uploaded_images_keep_sequential_page_numbers() -> None:
+    files = []
+    for _ in range(2):
+        image = Image.new("RGB", (240, 100), "white")
+        ImageDraw.Draw(image).rectangle((20, 20, 200, 30), fill="black")
+        content = BytesIO()
+        image.save(content, format="PNG")
+        files.append((f"answer-{len(files) + 1}.png", content.getvalue()))
+
+    result = extract_submission(None, files, _Recognizer())
+
+    assert [segment.page_number for segment in result.segments] == [1, 2]
+    assert [segment.text for segment in result.segments] == [
+        "recognized handwriting",
+        "recognized handwriting",
+    ]
+
+
 def test_scanned_pdf_ocr_preserves_page_references_and_low_confidence_warnings() -> None:
     pdf = fitz.open()
     for blank in (True, False):
@@ -238,6 +444,19 @@ def test_docx_table_content_empty_documents_and_corrupt_docx_are_explicit() -> N
 
     with pytest.raises(DocumentRejected, match="could not be decoded"):
         extract_document("broken.docx", b"not a DOCX package", _Recognizer())
+
+    image = Image.new("RGB", (40, 30), "white")
+    image_bytes = BytesIO()
+    image.save(image_bytes, format="PNG")
+    image_document = Document()
+    image_document.add_paragraph("Typed answer plus a handwritten image.")
+    image_document.add_picture(BytesIO(image_bytes.getvalue()))
+    image_docx = BytesIO()
+    image_document.save(image_docx)
+    image_result = extract_document("embedded-image.docx", image_docx.getvalue(), _Recognizer())
+    assert image_result.text == "Typed answer plus a handwritten image."
+    assert image_result.needs_review
+    assert any("embedded images" in warning for warning in image_result.warnings)
 
 
 def test_similarity_is_assignment_input_bounded_and_investigation_only() -> None:

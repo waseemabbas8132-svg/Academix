@@ -5,11 +5,17 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 import pytest
 
+from academix_ai.contracts import TextSegment
 from app.api.v1.routes import ai_evaluations
 from app.core.security import create_access_token
 from app.database.base import Base
 from app.main import app
-from app.models.ai_evaluation import AIEvaluation, EvaluationJob, QuestionEvaluation
+from app.models.ai_evaluation import (
+    AIEvaluation,
+    EvaluationJob,
+    ExtractedAnswer,
+    QuestionEvaluation,
+)
 from app.models.assignment import Assignment
 from app.models.submission import Submission
 from app.services import ai_evaluation_service
@@ -36,6 +42,55 @@ def _token(email: str = "teacher@academix.app", role: str | None = None) -> str:
 
 def _headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def test_extracted_answers_are_persisted_before_model_evaluation(monkeypatch) -> None:
+    _, _, submission_id = _create_submission()
+    with TestSessionLocal() as db:
+        submission = db.get(Submission, submission_id)
+        assert submission is not None
+        job = EvaluationJob(
+            submission_id=submission_id,
+            requested_by="teacher@academix.app",
+            source_updated_at=submission.updated_at,
+            rubric_updated_at=None,
+            status="processing",
+            attempt_count=1,
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+        snapshot = {
+            "attempt_count": 1,
+            "submission_id": submission_id,
+            "source_updated_at": submission.updated_at,
+            "assignment_id": submission.assignment_id,
+        }
+
+    monkeypatch.setattr(ai_evaluation_service, "SessionLocal", TestSessionLocal)
+    segments = (
+        TextSegment(
+            text="Actual extracted segment",
+            page_number=1,
+            source="handwritten_ocr",
+            confidence=0.9,
+            needs_review=False,
+        ),
+    )
+    assert ai_evaluation_service._persist_extracted_answers(
+        job_id,
+        snapshot,
+        segments,
+    )
+
+    with TestSessionLocal() as db:
+        job = db.get(EvaluationJob, job_id)
+        assert job is not None
+        assert job.status == "processing"
+        assert job.evaluation is None
+        assert [(item.text, item.page_number) for item in job.extracted_answers] == [
+            ("Actual extracted segment", 1)
+        ]
 
 
 def _create_submission() -> tuple[str, str, str]:

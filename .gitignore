@@ -105,3 +105,5 @@ __pycache__/
 build/
 .dart_tool/
 *.db
+academix_ai_engine.zip
+test-data/

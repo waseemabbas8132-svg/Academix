@@ -400,8 +400,10 @@ class _AcademicDashboardState extends State<AcademicDashboard> {
                       ],
                     ],
                     if (widget.mode != 'notifications')
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
                         children: [
                           TextButton(
                             onPressed: _offset == 0

@@ -45,16 +45,33 @@ class EvaluationPipeline:
         self.low_confidence_threshold = low_confidence_threshold
 
     def extract(self, request: EvaluationRequest) -> ExtractedDocument:
-        return extract_submission(
-            request.submission_text,
-            request.files,
-            self.recognizer,
-            max_pages=self.max_pages,
-            max_total_bytes=self.max_total_bytes,
-            low_confidence_threshold=self.low_confidence_threshold,
-        )
+        try:
+            return extract_submission(
+                request.submission_text,
+                request.files,
+                self.recognizer,
+                max_pages=self.max_pages,
+                max_total_bytes=self.max_total_bytes,
+                low_confidence_threshold=self.low_confidence_threshold,
+            )
+        finally:
+            close = getattr(self.recognizer, "close", None)
+            if callable(close):
+                close()
 
     def evaluate(
+        self,
+        request: EvaluationRequest,
+        extracted: ExtractedDocument | None = None,
+    ) -> EvaluationResult:
+        try:
+            return self._evaluate(request, extracted)
+        finally:
+            close = getattr(self.evaluator, "close", None)
+            if callable(close):
+                close()
+
+    def _evaluate(
         self,
         request: EvaluationRequest,
         extracted: ExtractedDocument | None = None,

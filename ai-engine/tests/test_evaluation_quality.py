@@ -147,7 +147,7 @@ def test_synthetic_benchmark_never_reports_human_accuracy_without_labels():
 
 def test_production_evaluator_requests_native_array_schema_and_keeps_rubric():
     response=httpx.Response(200,json={'response':json.dumps(payload())},request=httpx.Request('POST','http://127.0.0.1:11434/api/generate'))
-    with patch('httpx.post',return_value=response) as post:
+    with patch('evaluation.answer_evaluator.ensure_inference_memory'), patch('httpx.post',return_value=response) as post:
         score=OllamaAnswerEvaluator().evaluate(Q,'supported answer')
     request=post.call_args.kwargs['json']
     assert request['format']['properties']['evidence']['type']=='array'
@@ -155,6 +155,67 @@ def test_production_evaluator_requests_native_array_schema_and_keeps_rubric():
     assert request['options']['num_gpu']==0 and request['options']['seed']==42
     assert Q.model_answer in request['prompt'] and Q.prompt in request['prompt']
     assert score.suggested_marks==3
+
+
+def test_remote_evaluator_leaves_gpu_selection_to_ollama():
+    response = httpx.Response(
+        200,
+        json={"response": json.dumps(payload())},
+        request=httpx.Request("POST", "http://127.0.0.1:11434/api/generate"),
+    )
+    with patch("evaluation.answer_evaluator.ensure_inference_memory"), patch(
+        "httpx.post",
+        return_value=response,
+    ) as post:
+        score = OllamaAnswerEvaluator(num_gpu=None).evaluate(Q, "supported answer")
+
+    options = post.call_args.kwargs["json"]["options"]
+    assert "num_gpu" not in options
+    assert score.suggested_marks == 3
+
+
+def test_invalid_model_output_retries_once_then_abstains_for_review():
+    response = httpx.Response(
+        200,
+        json={"response": "{}"},
+        request=httpx.Request("POST", "http://127.0.0.1:11434/api/generate"),
+    )
+    with (
+        patch("evaluation.answer_evaluator.ensure_inference_memory"),
+        patch("httpx.post", return_value=response) as post,
+    ):
+        score = OllamaAnswerEvaluator().evaluate(Q, "supported answer")
+
+    assert post.call_count == 2
+    assert score.suggested_marks is None
+    assert score.needs_review
+    assert "failed twice" in score.explanation
+
+
+def test_evaluator_close_unloads_the_local_model():
+    response = httpx.Response(
+        200,
+        json={"response": json.dumps(payload())},
+        request=httpx.Request("POST", "http://127.0.0.1:11434/api/generate"),
+    )
+    unload_response = httpx.Response(
+        200,
+        json={},
+        request=httpx.Request("POST", "http://127.0.0.1:11434/api/generate"),
+    )
+    evaluator = OllamaAnswerEvaluator()
+    with (
+        patch("evaluation.answer_evaluator.ensure_inference_memory"),
+        patch("httpx.post", side_effect=[response, unload_response]) as post,
+    ):
+        evaluator.evaluate(Q, "supported answer")
+        evaluator.close()
+
+    assert post.call_count == 2
+    assert post.call_args_list[1].kwargs["json"] == {
+        "model": "qwen2.5:3b",
+        "keep_alive": 0,
+    }
 
 
 def test_missing_marks_and_invented_rubric_fields_are_rejected():

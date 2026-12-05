@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import httpx
 
 from academix_ai.contracts import QuestionInput, QuestionScore
+from academix_ai.resource_guard import ensure_inference_memory
 
 
 class EvaluationUnavailable(RuntimeError):
@@ -85,6 +86,7 @@ class OllamaAnswerEvaluator:
         base_url: str = "http://127.0.0.1:11434",
         model_name: str = "qwen2.5:3b",
         timeout_seconds: float = 180,
+        num_gpu: int | None = 0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         parsed_url = urlparse(self.base_url)
@@ -98,6 +100,8 @@ class OllamaAnswerEvaluator:
         self.model_name = model_name
         self.model_version = model_name
         self.timeout_seconds = timeout_seconds
+        self.num_gpu = num_gpu
+        self._model_may_be_loaded = False
 
     def _prompt(self, question: QuestionInput, answer: str) -> str:
         rubric = {
@@ -145,29 +149,65 @@ class OllamaAnswerEvaluator:
         if len(prompt.encode('utf-8')) > 6000:
             return abstain('CONTEXT_REVIEW_REQUIRED: prompt exceeds the conservative local context budget.')
 
-        try:
-            response = httpx.post(
-                f"{self.base_url}/api/generate",
-                json={
-                    "model": self.model_name,
-                    "prompt": prompt,
-                    "stream": False,
-                    "format": assessment_schema(question),
-                    "options": {"temperature": 0, "seed": 42, "num_thread": 4,
-                                "num_gpu": 0, "num_ctx": 8192, "num_predict": 512},
-                },
-                timeout=self.timeout_seconds,
-            )
-            response.raise_for_status()
-            generated = response.json().get("response")
-            if not isinstance(generated, str):
-                raise ValueError("The local model returned no response text.")
-            payload = json.loads(generated)
-            assessment = self._validate_output(payload, question, answer)
-        except (httpx.HTTPError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
-            raise EvaluationUnavailable(
-                "The local evaluation model did not return a valid assessment."
-            ) from error
+        if not self._model_may_be_loaded:
+            ensure_inference_memory("Ollama evaluation")
+
+        assessment = None
+        for attempt in range(2):
+            retry_prompt = prompt
+            if attempt:
+                retry_prompt += (
+                    "\nThe previous response failed strict JSON, score, or evidence "
+                    "validation. Re-evaluate the supplied answer and return only one "
+                    "valid JSON object. Do not invent supporting evidence."
+                )
+            try:
+                self._model_may_be_loaded = True
+                options = {
+                    "temperature": 0,
+                    "seed": 42,
+                    "num_thread": 4,
+                    "num_ctx": 8192,
+                    "num_predict": 512,
+                }
+                if self.num_gpu is not None:
+                    options["num_gpu"] = self.num_gpu
+                response = httpx.post(
+                    f"{self.base_url}/api/generate",
+                    json={
+                        "model": self.model_name,
+                        "prompt": retry_prompt,
+                        "stream": False,
+                        "format": assessment_schema(question),
+                        "options": options,
+                    },
+                    timeout=self.timeout_seconds,
+                )
+                response.raise_for_status()
+            except httpx.HTTPError as error:
+                raise EvaluationUnavailable(
+                    "The local evaluation model could not complete its request."
+                ) from error
+
+            try:
+                response_payload = response.json()
+                if not isinstance(response_payload, dict):
+                    raise ValueError("The local model returned an invalid response envelope.")
+                generated = response_payload.get("response")
+                if not isinstance(generated, str):
+                    raise ValueError("The local model returned no response text.")
+                payload = json.loads(generated)
+                assessment = self._validate_output(payload, question, answer)
+                break
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                if attempt == 1:
+                    return abstain(
+                        "INVALID_MODEL_OUTPUT: strict JSON, score, or evidence validation "
+                        "failed twice; teacher review is required."
+                    )
+
+        if assessment is None:
+            return abstain("INVALID_MODEL_OUTPUT: teacher review is required.")
 
         return QuestionScore(
             question_id=question.question_id,
@@ -179,6 +219,22 @@ class OllamaAnswerEvaluator:
             evidence=assessment.evidence,
             needs_review=assessment.needs_review,
         )
+
+    def close(self) -> None:
+        if not self._model_may_be_loaded:
+            return
+        try:
+            response = httpx.post(
+                f"{self.base_url}/api/generate",
+                json={"model": self.model_name, "keep_alive": 0},
+                timeout=min(self.timeout_seconds, 30),
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise EvaluationUnavailable(
+                "The local evaluation model could not be unloaded safely."
+            ) from error
+        self._model_may_be_loaded = False
 
     @staticmethod
     def _validate_output(

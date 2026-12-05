@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
+from dataclasses import replace
 from io import BytesIO
 from pathlib import PurePath
 from typing import Protocol
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 from PIL import Image
 
@@ -25,6 +27,74 @@ class OCRRecognizer(Protocol):
     def recognize(self, image: Image.Image): ...
 
 
+_PDF_IMAGE_DOMINANT_THRESHOLD = 0.5
+_PDF_MIN_TEXT_CHARACTERS_WITH_DOMINANT_IMAGE = 32
+_PDF_MIN_TEXT_WORDS_WITH_DOMINANT_IMAGE = 4
+_PDF_CAMSCANNER_MARKER = re.compile(
+    r"\b(?:scanned\s+(?:by|with|using)\s+)?cam\s*scanner\b",
+    re.IGNORECASE,
+)
+_PDF_PAGE_METADATA = re.compile(
+    r"^(?:page|p)\s*\d+(?:\s+of\s+\d+)?$",
+    re.IGNORECASE,
+)
+_PDF_URL = re.compile(r"^(?:https?://|www\.)\S+$", re.IGNORECASE)
+
+
+def _pdf_image_coverage(page) -> float:
+    page_area = page.rect.get_area()
+    if page_area <= 0:
+        return 0.0
+    image_rectangles = [
+        rectangle
+        for image in page.get_images(full=True)
+        if image[0] > 0
+        for rectangle in page.get_image_rects(image[0])
+    ]
+    return min(
+        sum(rectangle.get_area() for rectangle in image_rectangles) / page_area,
+        1.0,
+    )
+
+
+def _meaningful_pdf_text(page, text: str) -> str:
+    content_lines: list[str] = []
+    for line in text.splitlines():
+        cleaned = _PDF_CAMSCANNER_MARKER.sub("", line).strip()
+        normalized = re.sub(r"[^a-z0-9]+", " ", cleaned.casefold()).strip()
+        if (
+            not cleaned
+            or _PDF_PAGE_METADATA.fullmatch(normalized)
+            or _PDF_URL.fullmatch(cleaned)
+        ):
+            continue
+        content_lines.append(cleaned)
+
+    content = "\n".join(content_lines).strip()
+    visible_characters = [character for character in content if not character.isspace()]
+    if not visible_characters:
+        return ""
+    readable_characters = [
+        character
+        for character in visible_characters
+        if character.isprintable() and character != "\ufffd"
+    ]
+    if len(readable_characters) / len(visible_characters) < 0.8:
+        return ""
+    if not any(character.isalnum() for character in readable_characters):
+        return ""
+
+    if _pdf_image_coverage(page) >= _PDF_IMAGE_DOMINANT_THRESHOLD:
+        alphanumeric_characters = sum(character.isalnum() for character in content)
+        words = re.findall(r"\b[\w]+\b", content, flags=re.UNICODE)
+        if (
+            alphanumeric_characters < _PDF_MIN_TEXT_CHARACTERS_WITH_DOMINANT_IMAGE
+            or len(words) < _PDF_MIN_TEXT_WORDS_WITH_DOMINANT_IMAGE
+        ):
+            return ""
+    return content
+
+
 def _extract_pdf(
     content: bytes,
     recognizer: OCRRecognizer,
@@ -41,44 +111,79 @@ def _extract_pdf(
         document = fitz.open(stream=content, filetype="pdf")
     except (fitz.FileDataError, fitz.EmptyFileError) as error:
         raise DocumentRejected('PDF file could not be decoded; no answer was inferred.') from error
-    if document.needs_pass:
-        document.close()
-        raise DocumentRejected('Password-protected PDF requires manual review.')
-    if document.page_count > max_pages:
-        document.close()
-        raise DocumentRejected(f"PDF has more than the configured {max_pages} pages.")
+    with document:
+        if document.needs_pass:
+            raise DocumentRejected('Password-protected PDF requires manual review.')
+        if document.page_count > max_pages:
+            raise DocumentRejected(f"PDF has more than the configured {max_pages} pages.")
 
-    segments: list[TextSegment] = []
-    warnings: list[str] = []
-    for page_index, page in enumerate(document):
-        typed_text = page.get_text("text").strip()
-        if typed_text:
-            mixed = bool(page.get_images() or page.get_drawings() or page.first_annot)
-            if mixed:
-                warnings.append(f'Page {page_index + 1} has PDF text plus graphics/annotations; handwritten content may be missing. Check the original.')
-            segments.append(
-                TextSegment(
-                    text=typed_text,
-                    page_number=page_index + 1,
-                    source="pdf_text",
-                    needs_review=mixed,
+        segments: list[TextSegment] = []
+        warnings: list[str] = []
+        for page_index, page in enumerate(document):
+            page_number = page_index + 1
+            raw_text = page.get_text("text").strip()
+            meaningful_text = _meaningful_pdf_text(page, raw_text)
+            has_images = bool(page.get_images(full=True))
+            has_graphics = bool(page.get_drawings() or page.first_annot)
+            has_visual_content = has_images or has_graphics
+
+            if meaningful_text:
+                mixed = has_visual_content
+                if mixed:
+                    warnings.append(
+                        f"Page {page_number} has meaningful PDF text plus graphics or "
+                        "annotations; verify the original for content not represented "
+                        "in the text layer."
+                    )
+                segments.append(
+                    TextSegment(
+                        text=meaningful_text,
+                        page_number=page_number,
+                        source="pdf_text",
+                        needs_review=mixed,
+                    )
                 )
-            )
-            continue
+                continue
 
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-        image = Image.open(BytesIO(pixmap.tobytes("png")))
-        page_segments = recognize_page(
-            image,
-            recognizer,
-            page_number=page_index + 1,
-            low_confidence_threshold=low_confidence_threshold,
-        )
-        segments.extend(page_segments)
-        if any(segment.needs_review for segment in page_segments):
-            warnings.append(f"Page {page_index + 1} contains low-confidence OCR.")
+            if not has_visual_content:
+                segments.append(
+                    TextSegment(
+                        text="",
+                        page_number=page_number,
+                        source="pdf_text",
+                        needs_review=True,
+                    )
+                )
+                warnings.append(
+                    f"Page {page_number} contains no meaningful text or visible "
+                    "content; check the original."
+                )
+                continue
 
-    document.close()
+            if raw_text:
+                warnings.append(
+                    f"Page {page_number} contains only metadata or low-quality PDF "
+                    "text; page graphics were routed to OCR."
+                )
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+            with Image.open(BytesIO(pixmap.tobytes("png"))) as image:
+                image.load()
+                page_segments = recognize_page(
+                    image,
+                    recognizer,
+                    page_number=page_number,
+                    low_confidence_threshold=low_confidence_threshold,
+                )
+            segments.extend(page_segments)
+            if any(not segment.text.strip() for segment in page_segments):
+                warnings.append(
+                    f"Page {page_number} has no readable OCR text; manual review is required."
+                )
+            elif any(segment.needs_review for segment in page_segments):
+                warnings.append(
+                    f"Page {page_number} contains low-confidence OCR; manual review is required."
+                )
+
     return ExtractedDocument(tuple(segments), tuple(warnings))
 
 
@@ -91,6 +196,11 @@ def _extract_docx(content: bytes) -> ExtractedDocument:
 
     try:
         document = Document(BytesIO(content))
+        with ZipFile(BytesIO(content)) as package:
+            has_embedded_images = any(
+                name.startswith("word/media/") and not name.endswith("/")
+                for name in package.namelist()
+            )
     except (BadZipFile, PackageNotFoundError, OSError, ValueError) as error:
         raise DocumentRejected(
             "DOCX file could not be decoded; no answer was inferred."
@@ -103,13 +213,27 @@ def _extract_docx(content: bytes) -> ExtractedDocument:
         for cell in row.cells
     )
     text = "\n".join(value for value in paragraphs if value)
+    warnings = (
+        ("DOCX contains embedded images that were not OCR processed; check the original.",)
+        if has_embedded_images
+        else ()
+    )
     if not text:
         return ExtractedDocument(
             (),
-            ("DOCX contains no readable paragraph or table text; check the original.",),
+            warnings
+            + ("DOCX contains no readable paragraph or table text; check the original.",),
         )
     return ExtractedDocument(
-        (TextSegment(text=text, page_number=None, source="docx_text"),),
+        (
+            TextSegment(
+                text=text,
+                page_number=None,
+                source="docx_text",
+                needs_review=has_embedded_images,
+            ),
+        ),
+        warnings,
     )
 
 
@@ -188,7 +312,17 @@ def extract_submission(
             max_pages=remaining_pages,
             low_confidence_threshold=low_confidence_threshold,
         )
-        segments.extend(extracted.segments)
+        segments.extend(
+            replace(
+                segment,
+                page_number=(
+                    segment.page_number + pages_used
+                    if segment.page_number is not None
+                    else None
+                ),
+            )
+            for segment in extracted.segments
+        )
         warnings.extend(extracted.warnings)
         if PurePath(filename.replace('\\', '/')).suffix.lower() == '.pdf':
             import fitz

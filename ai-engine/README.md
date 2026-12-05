@@ -4,7 +4,9 @@ This component provides private document extraction, handwritten OCR,
 provisional answer evaluation, and assignment-scoped similarity signals. The
 FastAPI backend persists jobs and exposes teacher-only review endpoints.
 Flutter does not run OCR or model inference. AI marks remain suggestions until
-a teacher explicitly approves them.
+a teacher explicitly approves them in the default configuration. A separate,
+disabled-by-default remote worker integration can publish fully validated
+results automatically; see the remote integration guide.
 
 ## Requirements and setup
 
@@ -49,6 +51,12 @@ checkpoint and processor on a machine with internet access:
 
 The runtime uses local-only model loading by default, so it does not fetch
 weights during a request. Keep the model cache private.
+
+Inference requires at least 8 GiB of available physical memory. TrOCR is
+released after document extraction and before Ollama grading; Ollama is
+explicitly unloaded after grading. Evaluation jobs are processed one at a
+time. If memory is below the threshold or cannot be measured, model loading is
+blocked and no inference is started.
 
 Start the API from `backend` after configuring the PostgreSQL URL and secret
 environment variables:
@@ -107,6 +115,18 @@ Legacy `.doc` files are rejected for automatic extraction; convert them to
 submissions, and scanned-image OCR are supported. Multi-question documents
 without recognizable question headings are left unscored for teacher review.
 Similarity results are investigation signals, not proof of plagiarism.
+
+## Remote Colab worker
+
+The optional authenticated FastAPI worker is exposed by
+`academix_ai.remote_worker` at `/health` and `/v1/evaluate`. Install the
+`worker` extra in addition to the OCR extra, set `REMOTE_AI_API_TOKEN` using a
+private secret store, and expose the worker to Academix only through HTTPS.
+The worker uses CUDA for TrOCR when available and lets Ollama auto-select GPU
+layers; verify actual device/model allocation on the Colab runtime before
+claiming GPU inference. See the repository's
+[REMOTE_COLAB_AI_INTEGRATION.md](../REMOTE_COLAB_AI_INTEGRATION.md) for the
+contract, setup, and safe automatic-release behavior.
 
 ## Checks
 

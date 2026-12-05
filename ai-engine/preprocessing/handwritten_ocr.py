@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import gc
+import math
 from dataclasses import dataclass
 from functools import cached_property
-import math
-from pathlib import Path
 from typing import Protocol
 
 from PIL import Image
 
 from academix_ai.contracts import TextSegment
+from academix_ai.resource_guard import ensure_inference_memory
 from preprocessing.image_preprocessor import preprocess_image
 
 
@@ -77,6 +78,7 @@ class TrOCRHandwritingRecognizer:
 
     @cached_property
     def _loaded(self):
+        ensure_inference_memory("TrOCR")
         try:
             import torch
             from transformers import TrOCRProcessor, VisionEncoderDecoderModel
@@ -94,16 +96,27 @@ class TrOCRHandwritingRecognizer:
                 self.model_name,
                 local_files_only=self.local_files_only,
             )
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            model.to(device)
             model.eval()
-            return torch, processor, model
+            return torch, processor, model, device
         except Exception as error:
             raise OCRUnavailable(
                 f"Could not load local OCR model {self.model_name}."
             ) from error
 
+    def close(self) -> None:
+        loaded = self.__dict__.pop("_loaded", None)
+        if loaded is not None:
+            del loaded
+            gc.collect()
+
     def recognize(self, image: Image.Image) -> OCRLine:
-        torch, processor, model = self._loaded
-        inputs = processor(images=image.convert("RGB"), return_tensors="pt").pixel_values
+        torch, processor, model, device = self._loaded
+        inputs = processor(
+            images=image.convert("RGB"),
+            return_tensors="pt",
+        ).pixel_values.to(device)
         with torch.inference_mode():
             output = model.generate(
                 inputs,

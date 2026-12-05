@@ -22,6 +22,7 @@ from app.api.v1.routes.auth import (
     _current_user_from_token,
     require_role,
 )
+from app.core.config import get_settings
 from app.database.session import get_db
 from app.models.assignment import Assignment
 from app.models.assignment_rubric import AssignmentRubric
@@ -30,6 +31,8 @@ from app.models.submission import Submission, SubmissionRevision
 from app.models.uploaded_file import UploadedFile
 from app.repositories.assignments import (
     get_student_submission as find_student_submission,
+)
+from app.repositories.assignments import (
     list_assignment_submissions,
     list_class_assignments,
     list_student_submissions,
@@ -41,11 +44,12 @@ from app.schemas.assignment import (
     AssignmentUpdate,
     FileAttachmentResponse,
     GradeRequest,
-    SubmissionResponse,
     StudentAssignmentRubricResponse,
     StudentRubricCriterion,
     StudentRubricQuestion,
+    SubmissionResponse,
 )
+from app.services.ai_evaluation_service import create_job_snapshot, submit_evaluation_job
 from app.services.assignments import (
     assignment_counts,
     get_assignment_for_user,
@@ -116,8 +120,7 @@ def _submission_response(
             (
                 user["name"]
                 for email, user in DEMO_USERS.items()
-                if user["id"] == submission.student_id
-                or email == submission.student_id
+                if user["id"] == submission.student_id or email == submission.student_id
             ),
             None,
         )
@@ -138,13 +141,21 @@ def _submission_response(
         teacher_feedback=submission.teacher_feedback,
         graded_at=submission.graded_at,
         attachments=[_file_response(file) for file in submission.attachments],
-        revisions=[dict(
-            revision_number=r.revision_number, submission_text=r.submission_text,
-            status=r.status, is_late=r.is_late, submitted_at=r.submitted_at,
-            marks_obtained=r.marks_obtained, teacher_feedback=r.teacher_feedback,
-            graded_at=r.graded_at, created_at=r.created_at,
-            attachments=[_file_response(f) for f in r.attachments],
-        ) for r in submission.revisions],
+        revisions=[
+            dict(
+                revision_number=r.revision_number,
+                submission_text=r.submission_text,
+                status=r.status,
+                is_late=r.is_late,
+                submitted_at=r.submitted_at,
+                marks_obtained=r.marks_obtained,
+                teacher_feedback=r.teacher_feedback,
+                graded_at=r.graded_at,
+                created_at=r.created_at,
+                attachments=[_file_response(f) for f in r.attachments],
+            )
+            for r in submission.revisions
+        ],
         assignment_title=assignment.title,
         total_marks=assignment.total_marks,
         due_date=assignment.due_date,
@@ -251,8 +262,7 @@ def list_class_assignment_records(
         get_owned_class(db, class_id, current_user)
         assignments = list_class_assignments(db, class_id)
         return [
-            _assignment_response(db, assignment, include_counts=True)
-            for assignment in assignments
+            _assignment_response(db, assignment, include_counts=True) for assignment in assignments
         ]
     if current_user.role == "student":
         require_class_membership(db, class_id, current_user.email)
@@ -271,8 +281,7 @@ def list_class_assignment_records(
             .all()
         )
         return [
-            _assignment_response(db, assignment, include_counts=False)
-            for assignment in assignments
+            _assignment_response(db, assignment, include_counts=False) for assignment in assignments
         ]
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
@@ -488,8 +497,7 @@ def list_student_assignments(
         .all()
     )
     return [
-        _assignment_response(db, assignment, include_counts=False)
-        for assignment in assignments
+        _assignment_response(db, assignment, include_counts=False) for assignment in assignments
     ]
 
 
@@ -515,8 +523,13 @@ async def create_or_update_submission(
             detail="Add text or at least one file before submitting.",
         )
 
-    db.execute(select(Submission.id).where(Submission.assignment_id == assignment_id,
-        Submission.student_id == current_user.email).with_for_update())
+    db.execute(
+        select(Submission.id)
+        .where(
+            Submission.assignment_id == assignment_id, Submission.student_id == current_user.email
+        )
+        .with_for_update()
+    )
     submission = find_student_submission(db, assignment_id, current_user.email)
     if submission is not None and submission.status == "graded":
         raise HTTPException(
@@ -532,15 +545,15 @@ async def create_or_update_submission(
         )
     elif submission.status in {"submitted", "returned"}:
         revision = SubmissionRevision(
-                submission_id=submission.id,
-                revision_number=len(submission.revisions) + 1,
-                submission_text=submission.submission_text,
-                status=submission.status,
-                is_late=submission.is_late,
-                submitted_at=submission.submitted_at,
-                marks_obtained=submission.marks_obtained,
-                teacher_feedback=submission.teacher_feedback,
-                graded_at=submission.graded_at,
+            submission_id=submission.id,
+            revision_number=len(submission.revisions) + 1,
+            submission_text=submission.submission_text,
+            status=submission.status,
+            is_late=submission.is_late,
+            submitted_at=submission.submitted_at,
+            marks_obtained=submission.marks_obtained,
+            teacher_feedback=submission.teacher_feedback,
+            graded_at=submission.graded_at,
         )
         db.add(revision)
         db.flush()
@@ -558,6 +571,7 @@ async def create_or_update_submission(
     submission.graded_at = None
     db.add(submission)
     stored_files: list[UploadedFile] = []
+    evaluation_job = None
     try:
         db.flush()
         stored_files = await _store_uploads(
@@ -567,6 +581,12 @@ async def create_or_update_submission(
             submission_id=submission.id,
             commit=False,
         )
+        if not is_draft and get_settings().remote_ai_enabled:
+            evaluation_job = create_job_snapshot(
+                db,
+                submission=submission,
+                teacher_email=current_user.email,
+            )
         db.commit()
         db.refresh(submission)
     except IntegrityError as error:
@@ -586,6 +606,15 @@ async def create_or_update_submission(
             [uploaded_file.storage_key for uploaded_file in stored_files],
         )
         raise
+    if evaluation_job is not None:
+        try:
+            submit_evaluation_job(evaluation_job.id)
+        except RuntimeError:
+            logger.exception(
+                "Could not queue remote evaluation job %s; the submission remains saved "
+                "and the job remains pending.",
+                evaluation_job.id,
+            )
     return _submission_response(submission, assignment)
 
 
@@ -596,10 +625,7 @@ def list_my_submissions(
     db: Session = Depends(get_db),
 ) -> list[SubmissionResponse]:
     submissions = list_student_submissions(db, current_user.email, assignment_id)
-    return [
-        _submission_response(submission, submission.assignment)
-        for submission in submissions
-    ]
+    return [_submission_response(submission, submission.assignment) for submission in submissions]
 
 
 @router.get(
@@ -648,7 +674,9 @@ def download_file(
     try:
         path: Path = storage.resolve(uploaded_file.storage_key)
     except FileNotFoundError as error:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.") from error
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="File not found."
+        ) from error
     if not path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
     return FileResponse(
