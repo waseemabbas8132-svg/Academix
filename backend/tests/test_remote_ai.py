@@ -349,7 +349,7 @@ def _run_job_with_remote_response(
     return job_id
 
 
-def test_valid_remote_result_is_published_once_and_audited(monkeypatch):
+def test_valid_remote_result_requires_teacher_approval(monkeypatch):
     assignment_id, submission_id, _, _ = _create_submission()
     response = _response(submission_id=submission_id, assignment_id=assignment_id)
     job_id = _run_job_with_remote_response(monkeypatch, submission_id, response)
@@ -358,32 +358,34 @@ def test_valid_remote_result_is_published_once_and_audited(monkeypatch):
         submission = db.get(Submission, submission_id)
         job = db.get(EvaluationJob, job_id)
         assert submission is not None and job is not None
-        assert submission.status == "graded"
-        assert submission.marks_obtained == Decimal("8.00")
+        assert submission.status == "submitted"
+        assert submission.marks_obtained is None
         assert job.status == "completed"
         assert job.evaluation is not None
-        assert job.evaluation.review_status == "approved"
-        assert job.evaluation.approved_by == "remote-ai-worker"
+        evaluation = job.evaluation
+        assert evaluation.suggested_total == Decimal("8.00")
+        assert evaluation.review_status == "pending"
+        assert evaluation.approved_by is None
+        assert evaluation.approved_at is None
+        assert evaluation.approved_marks is None
+        assert evaluation.teacher_feedback is None
         audit = [
-            item for item in job.evaluation.feedback_items if item.kind == "remote_ai_auto_release"
+            item for item in evaluation.feedback_items
+            if item.kind == "remote_ai_auto_release"
         ]
         assert len(audit) == 1
-        assert audit[0].details["release_status"] == "released"
+        assert audit[0].details["release_status"] == "needs_review"
 
     ai_evaluation_service.process_evaluation_job(job_id)
+
     with TestSessionLocal() as db:
         job = db.get(EvaluationJob, job_id)
         assert job is not None and job.evaluation is not None
-        assert (
-            len(
-                [
-                    item
-                    for item in job.evaluation.feedback_items
-                    if item.kind == "remote_ai_auto_release"
-                ]
-            )
-            == 1
-        )
+        audit = [
+            item for item in job.evaluation.feedback_items
+            if item.kind == "remote_ai_auto_release"
+        ]
+        assert len(audit) == 1
 
 
 def test_needs_review_result_is_audited_without_publishing(monkeypatch):

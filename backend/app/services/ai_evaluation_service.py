@@ -522,15 +522,11 @@ def process_evaluation_job(job_id: str) -> None:
                     feedback=result.feedback[:10000],
                     model_name=result.model_name[:255],
                     model_version=result.model_version[:255],
-                    review_status="approved" if remote_publishable else "pending",
-                    approved_by="remote-ai-worker" if remote_publishable else None,
-                    approved_at=datetime.now(UTC) if remote_publishable else None,
-                    approved_marks=(
-                        Decimal(str(result.suggested_total))
-                        if remote_publishable and result.suggested_total is not None
-                        else None
-                    ),
-                    teacher_feedback=result.feedback[:10000] if remote_publishable else None,
+                    review_status="pending",
+                    approved_by=None,
+                    approved_at=None,
+                    approved_marks=None,
+                    teacher_feedback=None,
                 )
                 db.add(evaluation)
                 db.flush()
@@ -573,30 +569,13 @@ def process_evaluation_job(job_id: str) -> None:
                 if remote_enabled:
                     if remote_response is None:
                         raise RuntimeError("Remote evaluation response was not retained.")
-                    if remote_publishable:
-                        if result.suggested_total is None:
-                            raise RuntimeError("Validated remote grade has no total marks.")
-                        current_submission.marks_obtained = Decimal(str(result.suggested_total))
-                        current_submission.teacher_feedback = result.feedback[:10000]
-                        current_submission.status = "graded"
-                        current_submission.graded_at = datetime.now(UTC)
-                        current_submission.updated_at = current_submission.graded_at
                     db.add(
                         EvaluationFeedback(
                             evaluation_id=evaluation.id,
                             kind="remote_ai_auto_release",
-                            message=(
-                                "Remote AI grade was automatically released."
-                                if remote_publishable
-                                else (
-                                    "Remote AI result requires teacher review; "
-                                    "no grade was released."
-                                )
-                            ),
+                            message="Remote AI result requires teacher review; no grade was released.",
                             details={
-                                "release_status": (
-                                    "released" if remote_publishable else "needs_review"
-                                ),
+                                "release_status": "needs_review",
                                 "idempotency_key": job_id,
                                 "worker_version": remote_response.model_info.worker_version,
                                 "schema_validated": remote_response.schema_validated,
