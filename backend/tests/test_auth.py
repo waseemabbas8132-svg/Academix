@@ -1,34 +1,50 @@
 from fastapi.testclient import TestClient
+import httpx
 
 from app.main import app
 
 client = TestClient(app)
 
 
-def test_login_accepts_demo_credentials() -> None:
-    response = client.post(
-        "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+def register(email: str, role: str) -> httpx.Response:
+    return client.post(
+        "/api/v1/auth/register",
+        json={
+            "full_name": "Test User",
+            "email": email,
+            "password": "password123",
+            "password_confirmation": "password123",
+            "role": role,
+        },
     )
 
+
+def test_login_accepts_registered_credentials() -> None:
+    register("teacher@example.com", "teacher")
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "teacher@example.com", "password": "password123"},
+    )
     assert response.status_code == 200
     assert response.json()["user"]["role"] == "teacher"
-    assert response.json()["user"]["email"] == "teacher@academix.app"
+    assert response.json()["user"]["email"] == "teacher@example.com"
 
 
 def test_login_rejects_invalid_credentials() -> None:
+    register("invalid-login@example.com", "teacher")
     response = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "wrong-password"},
+        json={"email": "invalid-login@example.com", "password": "wrong-password"},
     )
 
     assert response.status_code == 401
 
 
 def test_student_login_and_me_endpoint() -> None:
+    register("student@example.com", "student")
     login_response = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": "student@example.com", "password": "password123"},
     )
 
     assert login_response.status_code == 200
@@ -45,9 +61,10 @@ def test_student_login_and_me_endpoint() -> None:
 
 
 def test_student_cannot_access_teacher_dashboard() -> None:
+    register("restricted-student@example.com", "student")
     login_response = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": "restricted-student@example.com", "password": "password123"},
     )
     token = login_response.json()["token"]
 

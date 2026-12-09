@@ -2,19 +2,18 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from app.core.security import create_access_token
+from conftest import (
+    TEST_STUDENT_EMAIL,
+    TEST_TEACHER_EMAIL,
+    login_test_user,
+)
 from app.main import app
 
 client = TestClient(app)
 
 
-def _login(email: str) -> str:
-    response = client.post(
-        "/api/v1/auth/login",
-        json={"email": email, "password": "password123"},
-    )
-    assert response.status_code == 200
-    return response.json()["token"]
+def _login(email: str, role: str) -> str:
+    return login_test_user(client, email, role)
 
 
 def _create_class(teacher_token: str) -> dict:
@@ -38,7 +37,7 @@ def _create_announcement(teacher_token: str, class_id: str) -> dict:
 
 
 def test_teacher_can_create_edit_and_delete_announcement() -> None:
-    token = _login("teacher@academix.app")
+    token = _login(TEST_TEACHER_EMAIL, "teacher")
     classroom = _create_class(token)
     announcement = _create_announcement(token, classroom["id"])
     headers = {"Authorization": f"Bearer {token}"}
@@ -60,13 +59,10 @@ def test_teacher_can_create_edit_and_delete_announcement() -> None:
 
 
 def test_teacher_cannot_manage_another_teachers_announcement() -> None:
-    owner_token = _login("teacher@academix.app")
+    owner_token = _login(TEST_TEACHER_EMAIL, "teacher")
     classroom = _create_class(owner_token)
     announcement = _create_announcement(owner_token, classroom["id"])
-    other_teacher = create_access_token(
-        subject="other.teacher@academix.app",
-        role="teacher",
-    )
+    other_teacher = _login("other.teacher@example.test", "teacher")
 
     response = client.put(
         f"/api/v1/announcements/{announcement['id']}",
@@ -77,10 +73,10 @@ def test_teacher_cannot_manage_another_teachers_announcement() -> None:
 
 
 def test_student_can_view_announcements_only_after_joining_class() -> None:
-    teacher_token = _login("teacher@academix.app")
+    teacher_token = _login(TEST_TEACHER_EMAIL, "teacher")
     classroom = _create_class(teacher_token)
     announcement = _create_announcement(teacher_token, classroom["id"])
-    student_token = _login("student@academix.app")
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
     headers = {"Authorization": f"Bearer {student_token}"}
 
     denied = client.get(
@@ -101,22 +97,24 @@ def test_student_can_view_announcements_only_after_joining_class() -> None:
     )
     assert response.status_code == 200
     assert [item["id"] for item in response.json()] == [announcement["id"]]
-    assert response.json()[0]["teacher_id"] == "teacher@academix.app"
+    assert response.json()[0]["teacher_id"] == TEST_TEACHER_EMAIL
 
 
 def test_student_cannot_create_announcement() -> None:
-    teacher_token = _login("teacher@academix.app")
+    teacher_token = _login(TEST_TEACHER_EMAIL, "teacher")
     classroom = _create_class(teacher_token)
     response = client.post(
         f"/api/v1/classes/{classroom['id']}/announcements",
-        headers={"Authorization": f"Bearer {_login('student@academix.app')}"},
+        headers={
+            "Authorization": f"Bearer {_login(TEST_STUDENT_EMAIL, 'student')}"
+        },
         json={"title": "Unauthorized", "content": "Students cannot post."},
     )
     assert response.status_code == 403
 
 
 def test_teacher_can_pin_and_unpin_announcement() -> None:
-    token = _login("teacher@academix.app")
+    token = _login(TEST_TEACHER_EMAIL, "teacher")
     classroom = _create_class(token)
     announcement = _create_announcement(token, classroom["id"])
     headers = {"Authorization": f"Bearer {token}"}
@@ -139,7 +137,7 @@ def test_teacher_can_pin_and_unpin_announcement() -> None:
 
 
 def test_announcement_title_and_content_cannot_be_blank() -> None:
-    token = _login("teacher@academix.app")
+    token = _login(TEST_TEACHER_EMAIL, "teacher")
     classroom = _create_class(token)
     response = client.post(
         f"/api/v1/classes/{classroom['id']}/announcements",

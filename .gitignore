@@ -107,3 +107,4 @@ build/
 *.db
 academix_ai_engine.zip
 test-data/
+backend/.academix_uploads/

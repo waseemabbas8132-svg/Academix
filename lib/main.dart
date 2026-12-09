@@ -1,9 +1,7 @@
-import 'package:academix/app/academix_app.dart';
-import 'package:academix/app/app_initializer.dart';
 import 'package:flutter/material.dart';
+import 'app/app.dart';
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  await AppInitializer.initialize();
-  runApp(const AcademixApp());
+  runApp(const AcademiXApp());
 }

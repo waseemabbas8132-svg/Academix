@@ -1,29 +1,42 @@
-class Validators {
-  const Validators._();
+class AcademiXValidators {
+  AcademiXValidators._();
 
-  static String? email(String? value) {
+  static String? requiredField(String? value, {String label = 'This field'}) {
     if (value == null || value.trim().isEmpty) {
-      return 'Email is required.';
+      return '$label is required';
     }
-
-    final emailPattern = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$');
-    if (!emailPattern.hasMatch(value.trim())) {
-      return 'Enter a valid email address.';
-    }
-
     return null;
   }
 
-  static String? required(String? value, [String fieldName = 'Field']) {
+  static String? email(String? value) {
     if (value == null || value.trim().isEmpty) {
-      return '$fieldName is required.';
+      return 'Please enter your email address';
+    }
+    final emailRegex = RegExp(r'^[\w\.\-]+@([\w\-]+\.)+[a-zA-Z]{2,}$');
+    if (!emailRegex.hasMatch(value.trim())) {
+      return 'Please enter a valid university email address';
     }
     return null;
   }
 
   static String? password(String? value) {
     if (value == null || value.length < 6) {
-      return 'Password must be at least 6 characters.';
+      return 'Password must be at least 6 characters';
+    }
+    return null;
+  }
+
+  static String? confirmPassword(String? value, String original) {
+    if (value != original) {
+      return 'Passwords do not match';
+    }
+    return null;
+  }
+
+  static String? marks(String? value, {int min = 1, int max = 500}) {
+    final parsed = int.tryParse(value?.trim() ?? '');
+    if (parsed == null || parsed < min || parsed > max) {
+      return 'Enter marks between $min and $max';
     }
     return null;
   }

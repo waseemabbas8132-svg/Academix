@@ -11,6 +11,9 @@ from app.database.base import Base
 
 class AcademicClass(Base):
     __tablename__ = "classes"
+    __table_args__ = (
+        UniqueConstraint("class_code", name="uq_classes_class_code"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     name: Mapped[str] = mapped_column(String(150), nullable=False)
@@ -18,7 +21,7 @@ class AcademicClass(Base):
     subject: Mapped[str] = mapped_column(String(100), nullable=False)
     room: Mapped[str | None] = mapped_column(String(100), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    class_code: Mapped[str] = mapped_column(String(12), nullable=False, unique=True, index=True)
+    class_code: Mapped[str] = mapped_column(String(12), nullable=False, index=True)
     teacher_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

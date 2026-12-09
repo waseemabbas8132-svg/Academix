@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import threading
 from collections import OrderedDict
@@ -25,6 +26,7 @@ from academix_ai.remote_contracts import (
 WORKER_VERSION = "1"
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 MAX_UPLOADS = 10
+logger = logging.getLogger(__name__)
 _bearer_scheme = HTTPBearer(auto_error=False)
 _idempotency_lock = threading.Lock()
 _idempotency_cache: OrderedDict[str, tuple[str, RemoteEvaluationResponse]] = OrderedDict()
@@ -42,7 +44,10 @@ app = FastAPI(
 
 
 def _configured_token() -> str:
-    token = os.environ.get("REMOTE_AI_API_TOKEN", "").strip()
+    token = os.environ.get("REMOTE_AI_TOKEN")
+    if token is None:
+        token = os.environ.get("REMOTE_AI_API_TOKEN", "")
+    token = token.strip()
     return token if len(token) >= 32 else ""
 
 
@@ -86,7 +91,26 @@ def _pipeline():
         max_pages=int(os.environ.get("AI_PROCESSING_MAX_PAGES", "30")),
         max_total_bytes=MAX_UPLOAD_BYTES,
         low_confidence_threshold=float(os.environ.get("AI_OCR_LOW_CONFIDENCE_THRESHOLD", "0.6")),
+        keep_models_loaded=True,
     )
+
+
+def _release_pipeline_resources() -> None:
+    from evaluation.answer_evaluator import EvaluationUnavailable
+
+    try:
+        _pipeline().close()
+    except EvaluationUnavailable as error:
+        logger.warning(
+            "Remote worker model cleanup failed (%s).",
+            type(error).__name__,
+        )
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _upload_signature(filename: str, content_type: str) -> bytes:
@@ -188,7 +212,31 @@ def evaluate(
             _idempotency_cache.move_to_end(idempotency_key)
             return cached[1]
 
-        result = _run_evaluation(request, validated_files)
+        from academix_ai.resource_guard import InferenceMemoryError
+        from evaluation.answer_evaluator import EvaluationUnavailable
+        from preprocessing.handwritten_ocr import OCRUnavailable
+
+        try:
+            result = _run_evaluation(request, validated_files)
+        except (InferenceMemoryError, OCRUnavailable, EvaluationUnavailable) as error:
+            _release_pipeline_resources()
+            logger.warning(
+                "Remote inference unavailable (%s); no result was generated.",
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Remote inference unavailable; no result was generated.",
+            ) from error
+        except RuntimeError as error:
+            if "out of memory" not in str(error).casefold():
+                raise
+            _release_pipeline_resources()
+            logger.warning("Remote inference ran out of memory; no result was generated.")
+            raise HTTPException(
+                status_code=503,
+                detail="Remote inference ran out of memory; no result was generated.",
+            ) from error
         _idempotency_cache[idempotency_key] = (fingerprint, result)
         if len(_idempotency_cache) > 500:
             _idempotency_cache.popitem(last=False)

@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,9 +32,24 @@ class Settings(BaseSettings):
     ai_similarity_max_segments: int = Field(default=500, ge=1, le=10000)
     ai_similarity_max_tokens: int = Field(default=1200, ge=100, le=10000)
     remote_ai_enabled: bool = False
-    remote_ai_base_url: str = ""
-    remote_ai_api_token: str = ""
+    remote_ai_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "REMOTE_AI_URL",
+            "REMOTE_AI_BASE_URL",
+            "remote_ai_base_url",
+        ),
+    )
+    remote_ai_api_token: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "REMOTE_AI_TOKEN",
+            "REMOTE_AI_API_TOKEN",
+            "remote_ai_api_token",
+        ),
+    )
     remote_ai_timeout_seconds: float = Field(default=180, gt=0, le=3600)
+    ai_evaluation_mode: str = "simulated"
 
     model_config = SettingsConfigDict(
         env_file=".env",

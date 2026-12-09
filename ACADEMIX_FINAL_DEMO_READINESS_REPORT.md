@@ -1,307 +1,374 @@
 # Academix Final Demo Readiness Report
 
-Audit date: 2026-12-05
-Repository: Academix
+## 1. Architecture inspected
 
-## 1. Project architecture inspected
+- **Flutter Web:** active app starts at `lib/main.dart`; routing and provider
+  setup are in `lib/app/app.dart`. Student and teacher screens are under
+  `lib/features/student/` and `lib/features/teacher/`.
+- **FastAPI:** backend app/routes/services/models are under `backend/app/`;
+  API routes are mounted under `/api/v1`.
+- **Database:** PostgreSQL is configured with `DATABASE_URL`; SQLAlchemy models
+  and Alembic migrations are in `backend/app/models/` and `backend/migrations/`.
+  The live `academix_db` database was reachable on PostgreSQL 18.7, with
+  Alembic at `20261117_manual_reviews`.
+- **AI engine:** separate Python package under `ai-engine/` contains OCR and
+  grading logic. The configured models are
+  `microsoft/trocr-base-handwritten` and Qwen 2.5 3B via Ollama.
+- **Remote AI:** authenticated Colab worker contract and backend integration
+  are documented in `REMOTE_COLAB_AI_INTEGRATION.md`; the Colab runbook is
+  `notebooks/Academix_Remote_AI_Colab.ipynb`. Live configuration has remote AI
+  disabled, with no worker URL or token configured. The backend accepts
+  `REMOTE_AI_URL`/`REMOTE_AI_TOKEN` and the prior
+  `REMOTE_AI_BASE_URL`/`REMOTE_AI_API_TOKEN` aliases.
 
-The project contains three main components:
+## 2. Feature verification
 
-- Flutter application under `lib/`, with Web, Android, iOS, Windows, macOS, and Linux targets.
-- FastAPI backend under `backend/app/`, with versioned routes under `/api/v1`.
-- Separate Python AI engine under `ai-engine/`, with preprocessing, OCR, Ollama evaluation, resource guards, and tests.
-
-Main frontend entry points:
-
-- `lib/main.dart`
-- `lib/app/academix_app.dart`
-- `lib/app/router/app_router.dart`
-- Teacher, student, class, assignment, submission, AI evaluation, manual review, and attachment screens under `lib/features/`.
-
-Backend areas:
-
-- Authentication and role checks: `backend/app/api/v1/routes/auth.py`, `backend/app/core/security.py`
-- Classes and memberships: `backend/app/api/v1/routes/classes.py`
-- Announcements: `backend/app/api/v1/routes/announcements.py`
-- Assignments and submissions: `backend/app/api/v1/routes/assignments.py`
-- AI jobs and review: `backend/app/api/v1/routes/ai_evaluations.py`
-- Manual reviews and grade release: `backend/app/api/v1/routes/submission_reviews.py`
-- File preview/download: `backend/app/api/v1/routes/file_previews.py` and the assignment routes
-- SQLAlchemy models in `backend/app/models/`
-- Alembic migrations in `backend/migrations/versions/`
-
-Database:
-
-- PostgreSQL is configured by `DATABASE_URL`.
-- The live local database is reachable and uses PostgreSQL.
-- Required tables include classes, memberships, announcements, assignments, rubrics, submissions, uploaded files, AI jobs/evaluation tables, and manual review tables.
-- Alembic is at head revision `20261117_manual_reviews`.
-
-AI:
-
-- TrOCR checkpoint: `microsoft/trocr-base-handwritten`
-- Local grading model: `qwen2.5:3b` through Ollama on loopback
-- OCR and Qwen inference are orchestrated by the backend and execute outside Flutter.
-- The resource guard requires at least 8 GiB of available physical memory.
-
-## 2. Features verified
+Status definitions: **Verified working** = directly tested; **Implemented but
+not live-tested** = present and covered only by code inspection or isolated
+tests; **Not implemented** = no supported implementation; **Blocked by
+external dependency** = a required service or resource is unavailable.
 
 | Feature | Status | Evidence |
 |---|---|---|
-| FastAPI startup | PASS | Live Uvicorn server started at `127.0.0.1:8000`; health returned `{"status":"ok"}` |
-| PostgreSQL connection | PASS | Live PostgreSQL dialect and `SELECT 1` succeeded; Alembic tables inspected |
-| Alembic migrations | PASS | Migration head is `20261117_manual_reviews` |
-| Demo teacher/student login | PASS | Live login returned user objects and JWTs for both demo accounts |
-| JWT `/auth/me` | PASS | Teacher and student tokens returned 200 |
-| Teacher/student role restrictions | PASS | Teacher endpoints rejected the student with 403; student endpoints rejected the teacher with 403 |
-| Teacher/student dashboards | PASS | Live dashboard endpoints returned 200 for the matching role |
-| Class visibility and membership APIs | PASS | Teacher and student class lists were populated; live demo class was visible |
-| Class roster and details APIs | PASS | Live roster returned 200; student class-details route required student membership as designed |
-| Announcements | PASS | Teacher and student live reads returned 200 |
-| Assignment list and published visibility | PASS | Live demo assignment was published and visible to the demo student |
-| Assignment submission records | PASS | Live demo submission records and statuses were retrieved |
-| File upload storage implementation | PASS | Backend tests cover upload and revisions; live demo record has one uploaded DOCX |
-| File download | PASS | Live authenticated download returned 200 and the DOCX content type |
-| Teacher submission review context | PASS | Live review endpoint returned rubric questions, source files, official status, and marks |
-| Teacher manual review roster/history | PASS | Live roster and history endpoints returned 200 |
-| Released grade privacy/data separation | PASS | Source grade data is separated from public released manual-review content; no manual-review record was fabricated |
-| Student grade display | PASS | Live student submission payload exposed the official demo grade `24.00 / 30.00` |
-| AI evaluation persistence/readback | PASS | Live demo evaluation job and evaluation were read successfully |
-| AI sample labeling | PASS | Existing live sample explicitly identified itself as a manual demonstration sample, not AI-generated |
-| OCR and Qwen unit/integration safeguards | PASS | AI suite passed resource guards, validation, extraction, and fallback tests |
-| Backend test suite | PASS | 76 backend tests passed |
-| AI engine test suite | PASS | 151 AI engine tests passed |
-| Flutter static analysis | PASS | `flutter analyze` found no issues |
-| Flutter full test suite | PASS | 38 Flutter tests passed after the narrow-layout fix |
-| Flutter Web build | PASS | `flutter build web` completed successfully |
-| Flutter Web HTTP output | PASS | Built output served successfully at `http://127.0.0.1:8080/` |
+| FastAPI health, login, JWT session | Verified working | Live `/api/v1/health`, teacher/student login, and `/auth/me` returned successfully. |
+| Role restrictions | Verified working | Correct-role dashboards returned 200; wrong-role dashboards and student access to private evaluation returned 403. |
+| PostgreSQL and migration state | Verified working | Live `academix_db`, PostgreSQL 18.7, Alembic `20261117_manual_reviews`. |
+| Local development CORS | Verified working | Browser-origin preflight was accepted for local Flutter origins. |
+| Class creation and student join | Verified working | Created an isolated QA class and joined it with the student test account. |
+| Assignment, rubric, publish, student visibility | Verified working | Created and published a QA assignment; it appeared in the student's API assignment list and frontend dashboard. |
+| Upload, storage, download, preview | Verified working | Uploaded a packaged synthetic handwritten PNG; DB/file persisted, downloaded bytes matched, and image preview returned successfully. |
+| Evaluation job persistence and failure safety | Verified working | A live teacher request created a job; the low-memory guard failed it before inference and saved no OCR or marks. |
+| Student grade privacy | Verified working | QA submission remained `submitted` with no official marks/feedback; student evaluation access returned 403. |
+| Teacher XLSX export | Verified working | Live export was a valid workbook and omitted the unpublished QA submission. |
+| Flutter tests and production build | Verified working | 13 Flutter tests passed; web build completed. |
+| Mobile dashboard render | Verified working | Fresh app at 390×844 displayed QA class/assignment; no new console or page errors after refresh. |
+| Teacher review UI, mark editing, live approval/release | Implemented but not live-tested | Backend workflow is covered by isolated tests, but no valid live assessment was available to review or release. |
+| Remote AI config aliases and Colab bootstrap notebook | Implemented but not live-tested | Environment aliases and worker endpoints pass local tests; notebook JSON and Python cells validate. No Colab runtime was available to execute it. |
+| Announcements and every secondary screen/button | Implemented but not live-tested | Not exercised end-to-end in this run. |
+| Live TrOCR/Qwen or Colab inference | Blocked by external dependency | Remote worker is unconfigured; local evaluation stopped at the 8 GiB safety guard (1.21 GiB available at request time). |
+| Registration, password reset, social sign-in, profile editing, persisted notifications | Not implemented | No corresponding backend endpoints; UI reports unsupported actions rather than simulating success. |
 
-## 3. Features not working
+## 3. Bugs and limitations discovered
 
-| Feature | Status | Detail |
-|---|---|---|
-| Live TrOCR inference | BLOCKED | Cached checkpoint exists, but the RAM guard stopped inference with only about 3.1 GiB available against an 8 GiB minimum |
-| Live Qwen 2.5 3B inference | BLOCKED | Ollama has `qwen2.5:3b` and loopback API is reachable, but the 8 GiB RAM guard stopped evaluation |
-| Excel export | FAIL | No `.xlsx`/Excel export implementation or route was found in backend or frontend source |
-| Live browser visual/console automation | NOT TESTED | No shared browser session was available; the Web build and HTTP serving were verified without browser console automation |
-| New destructive end-to-end database mutation | NOT TESTED | Existing demo records were used; no real or demo grade was modified and no experimental AI marks were published |
+1. **Decimal marks caused a live Flutter runtime error.** FastAPI returns
+   `Decimal` marks as strings (for example `"10.00"`), while the Flutter
+   assignment model previously cast them directly to `num`. The model now
+   accepts numeric strings and preserves fractional values; regression tests
+   cover both.
+2. **A narrow empty-class dashboard layout was unsafe.** The join button
+   inherited the app-wide infinite minimum width. Its local style and the
+   dashboard header constraints are now covered by a mobile-width widget test.
+3. **Legacy Flutter tests targeted deleted architecture.** They were replaced
+   with tests for the active repository, models, privacy, and screens; the full
+   suite now passes.
+4. **The old 8081 preview initially served stale compiled code.** It was
+   replaced with a fresh Flutter Web server; the current 390×844 page has no
+   new console/page errors.
+5. **FastAPI was unavailable at the start because no Uvicorn process was
+    listening on port 8000.** Starting it with the backend virtual environment
+    restored health/login access; PostgreSQL and local CORS then passed checks.
+6. **The default analyzer exits nonzero on informational lints.** It reports
+   15 `unnecessary_underscores` infos and no errors or warnings.
 
-## 4. Bugs discovered
+## 4. Bugs fixed and safety changes
 
-1. Narrow-width dashboard pagination used a `Row`, causing a 124-pixel RenderFlex overflow in the 360-pixel dashboard widget test.
-2. No Excel export implementation or route was found.
-3. The live AI model inference tests cannot run with the current free-memory level.
-4. The existing demo submission is grade-released in the legacy submission flow but has no manual `SubmissionReview` record. It is therefore not a valid test of the manual question-release workflow.
+- Connected the active Flutter provider and workflows to backend APIs where
+  endpoints exist; removed fabricated submission/OCR/AI-success results.
+- Connected student uploads to actual file bytes.
+- Kept remote AI evaluation provisional; teacher approval and publication are
+  separate actions. Added a test proving student grade privacy before release.
+- Added canonical `REMOTE_AI_URL` and `REMOTE_AI_TOKEN` settings while keeping
+  the legacy backend/worker variable names supported. Remote inference remains
+  disabled unless configured.
+- Added an opt-in model-retention policy for the serialized remote worker;
+  local evaluation still releases resources after each job. Recognized
+  model/resource failures return an unavailable response without marks.
+- Added a Colab notebook that installs and starts the existing AI engine,
+  caches TrOCR, starts Ollama/Qwen, protects the worker with bearer auth, and
+  exposes only its API through HTTPS. The notebook has not been run live.
+- Added teacher-scoped XLSX export for officially released grades.
+- Made unsupported registration/reset/social sign-in/profile/notification
+  actions explicitly unavailable rather than showing simulated success.
+- Added session initialization in the active app router and removed an unused
+  auth-screen import.
+- Fixed Flutter assignment parsing for decimal strings from the API and added
+  tests for integer and fractional marks.
+- Removed the configured-database-to-SQLite fallback so a failed configured
+  database connection is surfaced rather than appearing as an empty database.
+- No existing grade was edited, approved, published, or deleted. QA class,
+  assignment, submission, and failed evaluation-job records were added and
+  retained. No migration or destructive database operation was run.
 
-## 5. Bugs fixed
+## 5. Tests executed and actual results
 
-- Changed the dashboard pagination `Row` to a responsive `Wrap` with centered wrapping and 8-pixel spacing.
-- Re-ran the targeted 360-pixel dashboard test; it passed.
-- Re-ran the complete Flutter test suite; all 38 tests passed.
+- `backend\venv\Scripts\python.exe -m pytest -q` from `backend\`
+  - **91 passed**, 2 deprecation warnings.
+- `.venv\Scripts\python.exe -m pytest ai-engine\tests -q` from repository root
+  - **157 passed**, 1 deprecation warning.
+- Targeted remote tests:
+  - Backend `tests\test_remote_ai.py`: **13 passed**.
+  - AI-engine `tests\test_remote_worker.py` and `tests\test_pipeline.py`:
+    **24 passed**.
+- Colab notebook validation:
+  - Valid notebook JSON; all 8 Python cells parsed successfully.
+- Pylance Python syntax checks:
+  - No syntax errors in the modified config, pipeline, and worker modules.
+- `flutter test`
+  - **13 passed** after replacing obsolete legacy-path tests and adding
+    decimal-mark parser coverage.
+- `flutter analyze`
+  - **15 info diagnostics**, no errors or warnings; default command exits 1
+    because info diagnostics are treated as fatal.
+- `flutter analyze --no-fatal-infos`
+  - **Succeeded**; the same 15 informational lints remain.
+- `flutter build web --no-wasm-dry-run`
+  - **Succeeded**, output at `build\web`.
+- `backend\venv\Scripts\python.exe -m pytest tests\test_database_session.py -q`
+  - **1 passed** for the configured-database fallback regression.
+- Browser check of the refreshed app at 390×844
+  - Dashboard rendered with QA class/assignment; **0 new console errors and
+    0 page errors** after reload.
+- Live PostgreSQL, API and file workflow
+  - Completed against dedicated QA data; detailed stages and IDs are below.
 
-No unrelated existing changes or database records were altered.
+## 6. AI inference status
 
-## 6. Tests executed and actual results
+- The AI engine suite passes, but that does not establish inference
+  availability.
+- A live evaluation job was requested for the QA image. It failed with
+  `Insufficient free physical memory for TrOCR: 1.21 GiB available; at least
+  8 GiB is required. No inference was started.` No OCR, Qwen call, extracted
+  answer, or mark was produced.
+- `REMOTE_AI_ENABLED=false`; no remote base URL or token is configured and no
+  Colab worker was available. Remote contract tests use mocked responses.
+- The new Colab notebook and canonical config aliases are prepared and locally
+  tested, but the notebook has not been executed. No live OCR, Qwen result,
+  Colab GPU allocation, or remote teacher-review workflow is verified.
+- No OCR accuracy or grading accuracy is claimed.
+- No fine-tuning is claimed; unverified OCR output is not treated as ground
+  truth.
+- The remote worker checks and resource requirements are documented in
+  `REMOTE_COLAB_AI_INTEGRATION.md`. Do not bypass its RAM safety guard.
+- The current release flow is teacher-controlled; AI suggestions are
+  provisional and require explicit teacher approval/publication.
+- The student's dashboard also contains a pre-existing, teacher-approved
+  demonstration sample labeled `DEMO SAMPLE - NOT AI GENERATED` with
+  `live_ai_ran=false`. It was not changed and must not be presented as a live
+  OCR/model result.
 
-Commands and results:
+## 7. Database status
 
-- Backend: `python -m pytest -q` -> 76 passed, 2 warnings
-- AI engine: `python -m pytest -q` -> 151 passed
-- Flutter analysis: `flutter analyze` -> no issues
-- Flutter tests: `flutter test` -> 38 passed
-- Targeted dashboard test: passed
-- Flutter Web build: `flutter build web` -> built `build\web`
-- Live FastAPI health: returned 200 `status=ok`
-- Live PostgreSQL: PostgreSQL dialect, database tables, and `SELECT 1` verified
-- Live teacher/student login and role checks: passed
-- Live demo class, assignment, announcement, submission, review, and file-download calls: passed where implemented
-- Live TrOCR/Qwen smoke attempts: blocked by RAM guard
+- PostgreSQL connection: **VERIFIED** (`academix_db`, PostgreSQL 18.7).
+- Alembic version: **VERIFIED** (`20261117_manual_reviews`).
+- Live write/read verification was limited to the QA class, membership,
+  assignment, rubric, submission, uploaded file, and failed evaluation job.
+- An existing labeled demo evaluation is already approved/released; it was
+  inspected read-only and not modified.
+- Backend tests use isolated test fixtures and do not publish experimental
+  grades to real records.
 
-## 7. AI inference status
+## 8. Frontend/backend status
 
-- Ollama is running and exposes `qwen2.5:3b`.
-- The local Hugging Face cache contains `models--microsoft--trocr-base-handwritten`.
-- The local machine reports about 3.1 GiB available physical memory, below the required 8 GiB.
-- TrOCR loading was attempted only to the resource guard and was refused.
-- Qwen evaluation was attempted only to the resource guard and was refused.
-- No OCR text or AI marks are represented here as ground truth.
-- The project is not fine-tuned and has no valid claim of deployed OCR or grading accuracy.
-- The existing demo evaluation is explicitly labeled as prepared sample text and no-AI-run data.
-- Teacher-review fallback remains the safe demo path.
+- **Frontend:** current source passes 13 tests and builds; the mobile dashboard
+  rendered without new browser exceptions. Analyzer has 15 info-only lints.
+- **Backend:** 91 tests pass; live API, role checks, upload/preview/download,
+  evaluation-job failure persistence, and export were exercised.
+- **Database:** PostgreSQL connectivity and migration version verified.
+- **Remote AI:** disabled/unconfigured; live Colab inference blocked.
 
-## 8. Database status
+## 9. End-to-end demo status
 
-- PostgreSQL port 5432 is reachable.
-- Live database tables were inspected and all expected model groups exist.
-- Alembic reports migration head `20261117_manual_reviews`.
-- A dedicated live demo class, demo assignment, and demo submissions already exist.
-- One demo submission is graded at `24.00 / 30.00`.
-- Existing real/demo records were not modified or republished.
+**PARTIAL — live API workflow verified through persistence and safe AI
+failure; full grading/release remains blocked.**
 
-## 9. Frontend/backend status
+Live API stages completed: teacher/student login; class creation and joining;
+assignment/rubric creation and publishing; student visibility; synthetic
+handwritten PNG upload; persisted original-file download and image preview;
+teacher submission/job access; student denial of private evaluation access;
+failed local evaluation under the RAM guard; student grade remained null; and
+valid XLSX export excluded the unpublished QA submission.
 
-Backend: ready for local demo. It starts, authenticates demo accounts, applies role restrictions, serves dashboards/classes/assignments/reviews/files, and connects to PostgreSQL.
+OCR extraction, AI marks, teacher edits/approval, and release of a grade for
+this QA submission were **not** completed. No marks were fabricated. Therefore
+the requested complete teacher-to-student grading flow is **not verified** and
+Academix must not be described as fully working for AI grading.
 
-Frontend: ready for build and test; the narrow-width dashboard bug was fixed and all Flutter tests pass. Browser visual interaction and console/network automation remain unavailable in the current session.
+QA records retained in PostgreSQL:
 
-## 10. End-to-end demo status
+- Class: `da73acec-a563-4096-9656-0295df1bbe8c`
+- Assignment: `6b41ff67-7bec-4ad1-bb11-fe1e92dbfcf0`
+- Submission: `e3b8ae08-0464-4014-9548-3ff5f644bc35`
+- Failed evaluation job: `eb1fa7b0-4018-4213-a501-4694d8b96358`
 
-**PARTIAL PASS / SAFE FALLBACK**
+## 10. Startup commands
 
-The following stages were actually exercised:
+### Backend API
 
-1. Student login: PASS
-2. Student class visibility: PASS
-3. Student assignment visibility: PASS
-4. Existing demo submission attachment download: PASS
-5. Teacher review context and rubric: PASS
-6. AI evaluation readback: PASS as a clearly labeled non-AI sample
-7. Student official demo grade readback: PASS
-8. Teacher manual review roster: PASS
-
-The following stages could not be executed live:
-
-- Live handwritten OCR extraction
-- Live Qwen provisional scoring
-- Creation and publication of a new test submission
-- Manual save/approve/release of a new submission
-- Excel export
-
-Use the existing demo fixture only for UI demonstration and state that OCR and AI did not run.
-
-## 11. Exact commands to start all services
-
-From the repository root on Windows:
-
-### Backend
+From the repository root in PowerShell:
 
 ```powershell
 cd C:\Users\SUNNY.COMPUTERS\academix\backend
-..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+.\venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Health:
+Configure `backend\.env` first using `backend\.env.example` as a template.
+Required settings include a valid `DATABASE_URL` and a private strong
+`SECRET_KEY`. Do not paste secrets into the report or frontend.
 
-```text
-http://127.0.0.1:8000/api/v1/health
-```
+### Remote AI worker (Colab)
 
-### Ollama/Qwen
+Open `notebooks/Academix_Remote_AI_Colab.ipynb` in Google Colab, select a GPU
+runtime, add Colab Secrets `REMOTE_AI_TOKEN` and `NGROK_AUTHTOKEN`, upload the
+runtime-source ZIP when prompted, then run the notebook cells in order. From
+the repository root, create that ZIP in PowerShell with:
 
 ```powershell
-ollama serve
-ollama pull qwen2.5:3b
+$source = @('ai-engine\pyproject.toml', 'ai-engine\academix_ai', 'ai-engine\evaluation', 'ai-engine\inference', 'ai-engine\preprocessing')
+Compress-Archive -Path $source -DestinationPath ai-engine.zip
 ```
 
-Ollama must remain at loopback `127.0.0.1:11434`.
+The notebook installs the existing package with:
 
-### AI engine setup/smoke tests
-
-There is no separate production AI HTTP server. The AI pipeline is loaded by the backend.
-
-```powershell
-cd C:\Users\SUNNY.COMPUTERS\academix\ai-engine
-..\.venv\Scripts\python.exe -m pytest
+```bash
+python -m pip install -e ".[ocr,worker]"
 ```
 
-TrOCR cache can be downloaded only if the machine has sufficient memory and network access:
+The notebook starts the existing worker on port 8000 and opens an authenticated
+HTTPS tunnel. It prints the temporary base URL. Configure only in
+`backend\.env` (the remote token must never reach Flutter):
 
-```powershell
-cd C:\Users\SUNNY.COMPUTERS\academix
-.\.venv\Scripts\python.exe -c "from transformers import TrOCRProcessor, VisionEncoderDecoderModel; name='microsoft/trocr-base-handwritten'; TrOCRProcessor.from_pretrained(name); VisionEncoderDecoderModel.from_pretrained(name)"
+```dotenv
+REMOTE_AI_ENABLED=true
+REMOTE_AI_URL=https://<temporary-ngrok-host>
+REMOTE_AI_TOKEN=<same-secret-as-Colab>
+REMOTE_AI_TIMEOUT_SECONDS=900
 ```
 
-Do not run live inference if the RAM guard reports less than 8 GiB available.
+The backend also accepts legacy names `REMOTE_AI_BASE_URL` and
+`REMOTE_AI_API_TOKEN`.
 
 ### Flutter Web
 
 ```powershell
 cd C:\Users\SUNNY.COMPUTERS\academix
-flutter pub get
-flutter run -d chrome
+flutter run -d web-server --web-hostname 127.0.0.1 --web-port 8081 --dart-define=ACADEMIX_API_BASE_URL=http://127.0.0.1:8000
 ```
 
-Production-style build:
+Open `http://127.0.0.1:8081`. The API base URL can be changed with
+`--dart-define=ACADEMIX_API_BASE_URL=...`; never put the remote AI token in
+Flutter configuration.
 
-```powershell
-flutter build web
-cd build\web
-..\..\.\.venv\Scripts\python.exe -m http.server 8080
-```
+## 11. Test accounts
 
-Open `http://127.0.0.1:8080/`.
+The frontend quick-login preset uses `student@academix.app` and
+`teacher@academix.app`. Both test accounts authenticated successfully against
+the live API. No password or token is included in this report.
 
-## 12. Required environment variables
+## 12. Demo workflow and recovery
 
-Backend variables include:
+1. Start PostgreSQL and confirm backend environment configuration.
+2. Start FastAPI and verify its health endpoint before opening Flutter.
+3. Start Flutter Web and log in using a configured test account.
+4. Use the retained QA class/assignment or create fresh test-only records.
+   The test PNG is synthetic and explicitly labeled; it is not OCR ground
+   truth.
+5. Confirm the original upload and file preview before requesting evaluation.
+6. To demonstrate AI, first run the Colab notebook, configure the local backend
+   with its temporary HTTPS URL and shared token, then restart FastAPI. Confirm
+   authenticated worker health; this verifies liveness only.
+7. Submit a synthetic instructor-owned handwritten page with a teacher-created
+   rubric. Verify the persisted job, extracted text, and provisional result in
+   teacher review. Compare against the original, edit/approve as the teacher,
+   and explicitly publish.
+8. Confirm the student sees no private evaluation or grade before publication,
+   then sees the released grade; export only teacher-authorized released
+   results. If Colab is unavailable, the original submission remains saved and
+   no marks should be entered or published on behalf of AI.
 
-- `DATABASE_URL`
-- `SECRET_KEY`
-- `JWT_ALGORITHM`
-- `ACCESS_TOKEN_EXPIRE_MINUTES`
-- `CORS_ALLOWED_ORIGINS`
-- `AI_OLLAMA_BASE_URL`
-- `AI_OLLAMA_MODEL`
-- `AI_OCR_MODEL`
-- `AI_OCR_LOCAL_FILES_ONLY`
-- `UPLOAD_MAX_FILE_SIZE_BYTES`
-- `UPLOAD_STORAGE_PATH`
+If login fails, check FastAPI availability, `DATABASE_URL`, CORS settings, and
+the API base URL. If remote evaluation fails, keep the submission, inspect the
+evaluation-job error, confirm the worker/tunnel/token configuration, and use
+teacher review. Do not disable RAM guards or represent a failed inference as a
+grade.
 
-Do not copy live secrets into the repository or report.
+## 13. Final readiness decision
 
-## 13. Test accounts
+**NOT READY for the requested complete AI-grading demonstration.**
 
-Configured demo accounts:
+The local API/database workflow, file persistence, grade privacy, frontend
+build, and automated suites are verified. The blocking gap is live TrOCR/Qwen
+inference; consequently the QA submission could not proceed to teacher
+approval and official grade release. Use the current app only to demonstrate
+the verified non-AI workflow and safe failure behavior, and clearly label the
+existing manually prepared sample as non-AI.
 
-- Teacher: `teacher@academix.app`
-- Student: `student@academix.app`
+## 14. Final live AI inference acceptance attempt (2026-12-06)
 
-Passwords are implementation demo credentials already configured in the application. They are not repeated here.
+**Result: BLOCKED — no live inference was attempted.** No inference, approval,
+publication, or student-grade visibility is claimed.
 
-## 14. Demo workflow
+| Acceptance check | Result | Evidence |
+|---|---|---|
+| Backend/worker contract inspection | Verified at source level | The backend sends the shared `RemoteEvaluationRequest` as multipart `metadata`, repeats `files`, and sends bearer auth plus the job idempotency key. The worker validates and returns the same `RemoteEvaluationResponse` schema used by the backend client. |
+| Remote AI backend configuration | Blocked | `REMOTE_AI_ENABLED=false`; no URL or token is configured. No credentials were exposed or changed. |
+| Local FastAPI availability | Blocked | `127.0.0.1:8000` was not listening during this acceptance attempt. |
+| Colab sign-in/runtime | Blocked | Colab opened to its home page with a **Sign in** link. No authenticated account, notebook runtime, GPU, or Colab Secrets were available to this session. |
+| GPU/RAM, TrOCR, Ollama/Qwen, worker, HTTPS tunnel, remote auth/health | Not tested | No Colab runtime was available. A source-level health contract or local unit test is not a live health check. |
+| Handwritten synthetic submission and real inference | Not run | No image was submitted; there is no OCR output, Qwen response, model info, or provisional assessment from this attempt. |
+| Teacher review, approval, publication, student view | Not run | No live result existed to review; no grade was approved or published. |
+| Existing approved demo sample/data | Preserved | The approved sample was not used. No database rows, student files, or grades were changed during this acceptance attempt. |
+| Failure safeguards | Locally tested only | Backend remote tests: **13 passed**; AI worker tests: **3 passed**. These exercise mocks/test doubles and do not establish live failure behavior on Colab. |
 
-Use the dedicated demo class and existing demo data:
+No useful inference screenshot or Colab worker log exists because the runtime
+was not started. The shared Academix browser page was not logged in and showed
+only its accessibility control.
 
-1. Log in as the demo teacher or student.
-2. Open the class named `ACADEMIX TODAY DEMO - Water Cycle`.
-3. Open the published `DEMO: Water Cycle` assignment.
-4. Open the demo student submission.
-5. Download the attached DOCX.
-6. Open teacher review and show the three rubric questions and source file.
-7. Open the AI evaluation screen only to explain that the existing evaluation is a manually prepared sample; no OCR or Qwen inference ran.
-8. Use teacher manual review controls only if creating a genuinely new review; do not alter the existing grade.
-9. Show the demo student's existing official grade.
+### Manual steps to complete acceptance
 
-Do not present the sample text or marks as OCR/Qwen output.
+1. Sign in to Google Colab, open
+   [notebooks/Academix_Remote_AI_Colab.ipynb](./notebooks/Academix_Remote_AI_Colab.ipynb),
+   and select a GPU runtime. Add Colab Secrets `REMOTE_AI_TOKEN` (at least 32
+   characters) and `NGROK_AUTHTOKEN`; grant notebook access.
+2. From the repository root in PowerShell, create the runtime-source ZIP:
 
-## 15. Recovery instructions
+   ```powershell
+   $source = @('ai-engine\pyproject.toml', 'ai-engine\academix_ai', 'ai-engine\evaluation', 'ai-engine\inference', 'ai-engine\preprocessing')
+   Compress-Archive -Path $source -DestinationPath ai-engine.zip
+   ```
 
-- If FastAPI cannot start: verify PostgreSQL is running, `DATABASE_URL` is correct, and port 8000 is available.
-- If database fallback occurs: confirm `academix.db`/PostgreSQL is not being used unexpectedly; inspect startup logs before continuing.
-- If login fails: confirm the demo account and environment are active.
-- If Ollama fails: run `ollama serve`, verify `127.0.0.1:11434/api/tags`, and confirm `qwen2.5:3b` is installed.
-- If TrOCR fails: do not disable the RAM guard. Free memory or move to a sufficiently provisioned host.
-- If Flutter does not serve: stop stale Flutter processes, run `flutter clean` only if dependency/cache state is corrupted, then rerun `flutter pub get`.
-- If Excel export is required: it is currently a missing feature and needs implementation plus export-specific tests before demo use.
+3. Upload the ZIP when prompted and run notebook cells in order. Confirm the
+   notebook reports at least 8 GiB available RAM, actual PyTorch GPU status,
+   TrOCR loaded on the reported device, Ollama/Qwen pulled, worker started, and
+   authenticated HTTPS `/health` succeeded. Health alone does not pass
+   inference acceptance.
+4. Set the private backend values below, using the tunnel URL from Colab and
+   the same secret value. Never put the token in Flutter or a report:
 
-## 16. Remaining limitations
+   ```dotenv
+   REMOTE_AI_ENABLED=true
+   REMOTE_AI_URL=https://<temporary-ngrok-host>
+   REMOTE_AI_TOKEN=<same-secret-as-Colab>
+   REMOTE_AI_TIMEOUT_SECONDS=900
+   ```
 
-- Live AI inference is blocked by local memory.
-- No accuracy measurement or fine-tuned model claim is supported.
-- OCR predictions may require teacher review and must not be used as labels.
-- Excel export is not implemented.
-- Browser console and visual automation were not available.
-- The legacy `/grade` route can create an official status directly, while the manual review flow requires explicit save/review/release. For reliable privacy, demo the manual review workflow only.
-- The existing demo grade is a legacy/manual sample, not a newly executed AI result.
+5. Start PostgreSQL and FastAPI:
 
-## 17. Final readiness decision
+   ```powershell
+   cd C:\Users\SUNNY.COMPUTERS\academix\backend
+   .\venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+   ```
 
-**CONDITIONALLY READY FOR A SAFE LOCAL DEMO**
-
-PASS: backend startup, PostgreSQL, migrations, JWT, role restrictions, live class/assignment/announcement/submission read paths, file download, manual-review screens/data, Flutter analysis/tests/build, and the labeled non-AI demo fixture.
-
-BLOCKED: live TrOCR and live Qwen inference because available memory is below the enforced 8 GiB guard.
-
-FAIL: Excel export is absent.
-
-NOT TESTED: browser-level console/overflow automation and live creation/approval/publish of a new AI-powered submission.
+   Then start Flutter Web using the command in section 10 and log in with the
+   configured test accounts.
+6. Create a test-only class/assignment with an explicit rubric. Handwrite the
+   answer on a new synthetic page clearly labeled for testing; upload it via
+   the student workflow. Do not use the approved demo sample or real student
+   work.
+7. Verify the persisted job, original image, OCR text, question marks,
+   feedback, and model metadata in teacher review. Compare to the original,
+   edit/approve as the teacher, publish explicitly, then log in as the student
+   and verify the grade is visible only after publication. Check `ollama ps`
+   and `nvidia-smi` after inference to verify actual GPU allocation.
+8. Record the actual OCR/model response and capture screenshots/logs, then
+   update this report. If any dependency fails, record the job as failed or
+   needs-review; do not enter or publish invented marks.

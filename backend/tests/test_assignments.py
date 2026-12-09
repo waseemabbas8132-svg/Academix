@@ -1,23 +1,22 @@
+from io import BytesIO
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from openpyxl import load_workbook
 from fastapi.testclient import TestClient
 
-from app.core.security import create_access_token
+from conftest import (
+    TEST_STUDENT_EMAIL,
+    TEST_TEACHER_EMAIL,
+    login_test_user,
+)
 from app.main import app
 
 client = TestClient(app)
 
 
-def _login(email: str = "teacher@academix.app", role: str | None = None) -> str:
-    if role is not None:
-        return create_access_token(subject=email, role=role)
-    response = client.post(
-        "/api/v1/auth/login",
-        json={"email": email, "password": "password123"},
-    )
-    assert response.status_code == 200
-    return response.json()["token"]
+def _login(email: str = TEST_TEACHER_EMAIL, role: str = "teacher") -> str:
+    return login_test_user(client, email, role)
 
 
 def _create_class(teacher_token: str) -> dict:
@@ -105,7 +104,7 @@ def test_teacher_creates_edits_and_only_manages_own_assignments() -> None:
     assert updated.json()["title"] == "Revised work"
     assert updated.json()["total_marks"] == "25.00"
 
-    another_teacher = _login("other.teacher@academix.app", "teacher")
+    another_teacher = _login("other.teacher@example.test", "teacher")
     denied = client.put(
         f"/api/v1/assignments/{assignment['id']}",
         headers={"Authorization": f"Bearer {another_teacher}"},
@@ -123,7 +122,7 @@ def test_students_only_see_published_assignments_for_joined_classes() -> None:
     teacher_token = _login()
     classroom = _create_class(teacher_token)
     assignment = _create_assignment(teacher_token, classroom["id"])
-    student_token = _login("student@academix.app")
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
     _join_class(student_token, classroom["class_code"])
     headers = {"Authorization": f"Bearer {student_token}"}
 
@@ -133,7 +132,7 @@ def test_students_only_see_published_assignments_for_joined_classes() -> None:
     assert visible.status_code == 200
     assert [item["id"] for item in visible.json()] == [assignment["id"]]
 
-    another_student = _login("another.student@academix.app", "student")
+    another_student = _login("another.student@example.test", "student")
     denied = client.get(
         f"/api/v1/assignments/{assignment['id']}",
         headers={"Authorization": f"Bearer {another_student}"},
@@ -150,8 +149,8 @@ def test_submission_upserts_once_supports_multiple_files_and_flags_late_work() -
         due_date=datetime.now(UTC) - timedelta(minutes=1),
     )
     _publish(teacher_token, assignment["id"])
-    student_one = _login("student@academix.app")
-    student_two = _login("another.student@academix.app", "student")
+    student_one = _login(TEST_STUDENT_EMAIL, "student")
+    student_two = _login("another.student@example.test", "student")
     _join_class(student_one, classroom["class_code"])
     _join_class(student_two, classroom["class_code"])
 
@@ -196,7 +195,7 @@ def test_draft_return_and_resubmission_preserve_attempt_history() -> None:
     classroom = _create_class(teacher_token)
     assignment = _create_assignment(teacher_token, classroom["id"])
     _publish(teacher_token, assignment["id"])
-    student_token = _login("student@academix.app")
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
     _join_class(student_token, classroom["class_code"])
     student_headers = {"Authorization": f"Bearer {student_token}"}
 
@@ -234,7 +233,7 @@ def test_failed_submission_upload_does_not_commit_submission() -> None:
     classroom = _create_class(teacher_token)
     assignment = _create_assignment(teacher_token, classroom["id"])
     _publish(teacher_token, assignment["id"])
-    student_token = _login("student@academix.app")
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
     _join_class(student_token, classroom["class_code"])
     headers = {"Authorization": f"Bearer {student_token}"}
 
@@ -260,7 +259,7 @@ def test_teacher_grading_checks_marks_and_student_sees_feedback() -> None:
     classroom = _create_class(teacher_token)
     assignment = _create_assignment(teacher_token, classroom["id"])
     _publish(teacher_token, assignment["id"])
-    student_token = _login("student@academix.app")
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
     _join_class(student_token, classroom["class_code"])
     submission = _submit(student_token, assignment["id"]).json()
     teacher_headers = {"Authorization": f"Bearer {teacher_token}"}
@@ -292,6 +291,61 @@ def test_teacher_grading_checks_marks_and_student_sees_feedback() -> None:
 
     locked = _submit(student_token, assignment["id"], text="Changed after grading")
     assert locked.status_code == 409
+
+
+def test_grade_export_is_teacher_scoped_and_contains_released_grades_only() -> None:
+    teacher_token = _login()
+    classroom = _create_class(teacher_token)
+    assignment = _create_assignment(teacher_token, classroom["id"])
+    _publish(teacher_token, assignment["id"])
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
+    _join_class(student_token, classroom["class_code"])
+    submission = _submit(student_token, assignment["id"]).json()
+    teacher_headers = {"Authorization": f"Bearer {teacher_token}"}
+
+    before_release = client.get(
+        "/api/v1/teacher/grades/export",
+        headers=teacher_headers,
+        params={"class_id": classroom["id"]},
+    )
+    assert before_release.status_code == 200
+    workbook = load_workbook(BytesIO(before_release.content), read_only=True)
+    assert list(workbook.active.values) == [
+        (
+            "Student ID",
+            "Class",
+            "Assignment",
+            "Marks",
+            "Maximum marks",
+            "Graded at (UTC)",
+            "Teacher feedback",
+        )
+    ]
+
+    graded = client.post(
+        f"/api/v1/submissions/{submission['id']}/grade",
+        headers=teacher_headers,
+        json={"marks_obtained": "14.50", "teacher_feedback": "Reviewed."},
+    )
+    assert graded.status_code == 200
+    exported = client.get(
+        "/api/v1/teacher/grades/export",
+        headers=teacher_headers,
+        params={"class_id": classroom["id"]},
+    )
+    assert exported.status_code == 200
+    workbook = load_workbook(BytesIO(exported.content), read_only=True)
+    rows = list(workbook.active.values)
+    assert len(rows) == 2
+    assert rows[1][0] == TEST_STUDENT_EMAIL
+    assert rows[1][3:5] == (14.5, 20.0)
+    assert rows[1][6] == "Reviewed."
+
+    denied = client.get(
+        "/api/v1/teacher/grades/export",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert denied.status_code == 403
 
 
 def test_assignment_files_validate_content_and_enforce_download_access() -> None:
@@ -333,7 +387,7 @@ def test_assignment_files_validate_content_and_enforce_download_access() -> None
     assert teacher_download.status_code == 200
     assert teacher_download.content.startswith(b"%PDF-")
 
-    student_token = _login("student@academix.app")
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
     nonmember_download = client.get(
         file_record["download_url"],
         headers={"Authorization": f"Bearer {student_token}"},
@@ -354,8 +408,8 @@ def test_students_cannot_read_other_students_submission_files() -> None:
     classroom = _create_class(teacher_token)
     assignment = _create_assignment(teacher_token, classroom["id"])
     _publish(teacher_token, assignment["id"])
-    student_one = _login("student@academix.app")
-    student_two = _login("another.student@academix.app", "student")
+    student_one = _login(TEST_STUDENT_EMAIL, "student")
+    student_two = _login("another.student@example.test", "student")
     _join_class(student_one, classroom["class_code"])
     _join_class(student_two, classroom["class_code"])
     submission = _submit(
@@ -375,7 +429,7 @@ def test_student_cannot_access_drafts_and_teacher_cannot_submit() -> None:
     teacher_token = _login()
     classroom = _create_class(teacher_token)
     assignment = _create_assignment(teacher_token, classroom["id"])
-    student_token = _login("student@academix.app")
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
     _join_class(student_token, classroom["class_code"])
 
     denied_assignment = client.get(
@@ -400,7 +454,7 @@ def test_teacher_can_archive_assignment_without_erasing_submission_history() -> 
     classroom = _create_class(teacher_token)
     assignment = _create_assignment(teacher_token, classroom["id"])
     _publish(teacher_token, assignment["id"])
-    student_token = _login("student@academix.app")
+    student_token = _login(TEST_STUDENT_EMAIL, "student")
     _join_class(student_token, classroom["class_code"])
     submission = _submit(student_token, assignment["id"]).json()
 

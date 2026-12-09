@@ -12,6 +12,7 @@ from app.models.classroom import AcademicClass, ClassMembership
 from app.models.submission import Submission, SubmissionRevision
 from app.models.uploaded_file import UploadedFile
 from app.models.submission_review import SubmissionReview
+from app.models.user import User
 
 __all__ = [
     "AcademicClass",
@@ -28,4 +29,5 @@ __all__ = [
     "AIEvaluation",
     "QuestionEvaluation",
     "EvaluationFeedback",
+    "User",
 ]

@@ -28,6 +28,6 @@ def test_additive_upgrade_preserves_existing_attachment_and_submission_rows(tmp_
         assert db.execute('SELECT id,submission_id,storage_key,original_filename,content_type,size_bytes FROM uploaded_files').fetchall()==file_before
         assert db.execute('SELECT submission_revision_id FROM uploaded_files').fetchone()==(None,)
         assert db.execute('SELECT count(*) FROM submission_reviews').fetchone()==(0,)
-        assert db.execute('SELECT version_num FROM alembic_version').fetchone()==('20261117_manual_reviews',)
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone()==('20261117_users',)
     # Upgrading the same database again is a no-op, not a second migration.
     upgrade('head')

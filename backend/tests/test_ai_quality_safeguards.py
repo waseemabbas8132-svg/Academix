@@ -5,20 +5,13 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
-from app.database.base import Base
+from app.core.config import Settings
 from app.models.ai_evaluation import AIEvaluation, EvaluationJob, QuestionEvaluation
 from app.models.submission import Submission
 from app.schemas.ai_evaluation import EvaluationApprovalInput
 from app.services import ai_evaluation_service as service
-from conftest import TestSessionLocal, test_engine
+from conftest import TEST_TEACHER_EMAIL, TestSessionLocal
 from test_ai_evaluations import _create_submission, _headers, client
-
-
-@pytest.fixture(autouse=True)
-def isolated():
-    Base.metadata.drop_all(bind=test_engine); Base.metadata.create_all(bind=test_engine)
-    yield
-    Base.metadata.drop_all(bind=test_engine); Base.metadata.create_all(bind=test_engine)
 
 
 def setup_job(*, completed=True, suggested=None):
@@ -30,7 +23,7 @@ def setup_job(*, completed=True, suggested=None):
     assert response.status_code==200
     with TestSessionLocal() as db:
         submission=db.get(Submission,sid)
-        job=EvaluationJob(submission_id=sid,requested_by='teacher@academix.app',
+        job=EvaluationJob(submission_id=sid,requested_by=TEST_TEACHER_EMAIL,
                           source_updated_at=submission.updated_at,
                           rubric_updated_at=datetime.fromisoformat(response.json()['updated_at']),
                           status='completed' if completed else 'pending',attempt_count=1 if completed else 0)
@@ -121,6 +114,7 @@ def test_old_attempt_cannot_complete_or_fail_a_retried_job(monkeypatch,raises):
             return result()
     monkeypatch.setattr(service,'SessionLocal',TestSessionLocal)
     monkeypatch.setattr(service,'create_pipeline',lambda:Pipeline())
+    monkeypatch.setattr(service,'get_settings',lambda:Settings(ai_evaluation_mode='real'))
     service.process_evaluation_job(jid)
     with TestSessionLocal() as db:
         job=db.get(EvaluationJob,jid)
@@ -141,6 +135,7 @@ def test_worker_never_replaces_existing_official_teacher_grade(monkeypatch):
         def evaluate(self,request,extracted):return result()
     monkeypatch.setattr(service,'SessionLocal',TestSessionLocal)
     monkeypatch.setattr(service,'create_pipeline',lambda:Pipeline())
+    monkeypatch.setattr(service,'get_settings',lambda:Settings(ai_evaluation_mode='real'))
     from app.models.ai_evaluation import EvaluationFeedback
     monkeypatch.setattr(service,'_compare_with_peers',lambda *args,**kwargs:[
         EvaluationFeedback(kind='similarity_signal',similarity_score=.99,

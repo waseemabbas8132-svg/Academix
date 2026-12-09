@@ -11,47 +11,34 @@ from academix_ai.remote_contracts import (
     RemoteEvaluationRequest,
     RemoteEvaluationResponse,
 )
-from conftest import TestSessionLocal, test_engine
 from fastapi.testclient import TestClient
 
 from app.api.v1.routes import assignments
 from app.core.config import Settings
-from app.core.security import create_access_token
-from app.database.base import Base
 from app.main import app
 from app.models.ai_evaluation import EvaluationJob
 from app.models.assignment_rubric import AssignmentRubric
 from app.models.submission import Submission
 from app.services import ai_evaluation_service
 from app.services.remote_ai_client import RemoteAIClient, RemoteAIError, RemoteAIProtocolError
+from conftest import (
+    TEST_STUDENT_EMAIL,
+    TEST_TEACHER_EMAIL,
+    TestSessionLocal,
+    login_test_user,
+)
 
 client = TestClient(app)
 TOKEN = "remote-ai-test-token-" + ("x" * 32)
 
 
-@pytest.fixture(autouse=True)
-def isolate_remote_ai_database():
-    Base.metadata.drop_all(bind=test_engine)
-    Base.metadata.create_all(bind=test_engine)
-    yield
-    Base.metadata.drop_all(bind=test_engine)
-    Base.metadata.create_all(bind=test_engine)
-
-
-def _headers(email: str, role: str | None = None) -> dict[str, str]:
-    token = (
-        create_access_token(subject=email, role=role)
-        if role
-        else client.post(
-            "/api/v1/auth/login",
-            json={"email": email, "password": "password123"},
-        ).json()["token"]
-    )
+def _headers(email: str, role: str = "teacher") -> dict[str, str]:
+    token = login_test_user(client, email, role)
     return {"Authorization": f"Bearer {token}"}
 
 
 def _create_submission() -> tuple[str, str, str, str]:
-    teacher_headers = _headers("teacher@academix.app")
+    teacher_headers = _headers(TEST_TEACHER_EMAIL)
     classroom = client.post(
         "/api/v1/classes",
         headers=teacher_headers,
@@ -83,7 +70,7 @@ def _create_submission() -> tuple[str, str, str, str]:
         },
     )
     assert rubric.status_code == 200
-    student_headers = _headers("student@academix.app")
+    student_headers = _headers(TEST_STUDENT_EMAIL, "student")
     joined = client.post(
         "/api/v1/classes/join",
         headers=student_headers,
@@ -181,11 +168,28 @@ def _response(
 
 def _settings() -> Settings:
     return Settings(
+        ai_evaluation_mode="real",
         remote_ai_enabled=True,
         remote_ai_base_url="https://worker.example.test",
         remote_ai_api_token=TOKEN,
         remote_ai_timeout_seconds=0.1,
     )
+
+
+def test_remote_settings_accepts_new_and_legacy_environment_names(monkeypatch):
+    monkeypatch.setenv("REMOTE_AI_URL", "https://new-worker.example.test")
+    monkeypatch.setenv("REMOTE_AI_TOKEN", TOKEN)
+    current = Settings(_env_file=None)
+    assert current.remote_ai_base_url == "https://new-worker.example.test"
+    assert current.remote_ai_api_token == TOKEN
+
+    monkeypatch.delenv("REMOTE_AI_URL")
+    monkeypatch.delenv("REMOTE_AI_TOKEN")
+    monkeypatch.setenv("REMOTE_AI_BASE_URL", "https://legacy-worker.example.test")
+    monkeypatch.setenv("REMOTE_AI_API_TOKEN", TOKEN)
+    legacy = Settings(_env_file=None)
+    assert legacy.remote_ai_base_url == "https://legacy-worker.example.test"
+    assert legacy.remote_ai_api_token == TOKEN
 
 
 def test_remote_health_request_authenticates_and_validates_worker_health():
@@ -258,7 +262,7 @@ def test_invalid_remote_json_is_rejected():
         remote.evaluate(_remote_request(), files=[], idempotency_key="job-0123456789")
 
 
-def test_empty_ocr_response_is_needs_review_and_never_publishable():
+def test_empty_ocr_response_requires_teacher_review_without_a_grade():
     response = _response(
         extracted_text="",
         marks=None,
@@ -273,10 +277,10 @@ def test_empty_ocr_response_is_needs_review_and_never_publishable():
         "assignment_total_marks": 10,
         "questions": [SimpleNamespace(question_id="q1", max_marks=Decimal("10"))],
     }
-    _, result, publishable = ai_evaluation_service._remote_result(response, snapshot)
+    _, result, review_ready = ai_evaluation_service._remote_result(response, snapshot)
     assert result.suggested_total is None
     assert result.needs_review is True
-    assert publishable is False
+    assert review_ready is False
 
 
 def test_remote_marks_above_question_maximum_are_rejected():
@@ -316,7 +320,7 @@ def _create_job(submission_id: str) -> str:
         rubric = db.query(AssignmentRubric).filter_by(assignment_id=submission.assignment_id).one()
         job = EvaluationJob(
             submission_id=submission_id,
-            requested_by="teacher@academix.app",
+            requested_by=TEST_TEACHER_EMAIL,
             source_updated_at=submission.updated_at,
             rubric_updated_at=rubric.updated_at,
             status="pending",
@@ -329,7 +333,7 @@ def _create_job(submission_id: str) -> str:
 def _run_job_with_remote_response(
     monkeypatch,
     submission_id: str,
-    response: RemoteEvaluationResponse,
+    response: RemoteEvaluationResponse | Exception,
 ) -> str:
     job_id = _create_job(submission_id)
     monkeypatch.setattr(ai_evaluation_service, "SessionLocal", TestSessionLocal)
@@ -342,6 +346,8 @@ def _run_job_with_remote_response(
         def evaluate(self, request, *, files, idempotency_key):
             assert request.submission_id == submission_id
             assert idempotency_key == job_id
+            if isinstance(response, Exception):
+                raise response
             return response
 
     monkeypatch.setattr(ai_evaluation_service, "RemoteAIClient", FakeRemoteClient)
@@ -349,7 +355,9 @@ def _run_job_with_remote_response(
     return job_id
 
 
-def test_valid_remote_result_requires_teacher_approval(monkeypatch):
+def test_valid_remote_result_stays_private_until_teacher_approves_and_publishes(
+    monkeypatch,
+):
     assignment_id, submission_id, _, _ = _create_submission()
     response = _response(submission_id=submission_id, assignment_id=assignment_id)
     job_id = _run_job_with_remote_response(monkeypatch, submission_id, response)
@@ -362,30 +370,80 @@ def test_valid_remote_result_requires_teacher_approval(monkeypatch):
         assert submission.marks_obtained is None
         assert job.status == "completed"
         assert job.evaluation is not None
-        evaluation = job.evaluation
-        assert evaluation.suggested_total == Decimal("8.00")
-        assert evaluation.review_status == "pending"
-        assert evaluation.approved_by is None
-        assert evaluation.approved_at is None
-        assert evaluation.approved_marks is None
-        assert evaluation.teacher_feedback is None
+        evaluation_id = job.evaluation.id
+        assert job.evaluation.suggested_total == Decimal("8")
+        assert job.evaluation.review_status == "pending"
+        assert job.evaluation.approved_by is None
+        assert job.evaluation.approved_at is None
+        assert job.evaluation.approved_marks is None
+        assert job.evaluation.teacher_feedback is None
         audit = [
-            item for item in evaluation.feedback_items
-            if item.kind == "remote_ai_auto_release"
+            item for item in job.evaluation.feedback_items if item.kind == "remote_ai_assessment"
         ]
         assert len(audit) == 1
-        assert audit[0].details["release_status"] == "needs_review"
+        assert audit[0].details["release_status"] == "awaiting_teacher_approval"
+        assert audit[0].details["approval_required"] is True
+        assert audit[0].details["grade_published"] is False
+        assert audit[0].details["idempotency_key"] == job_id
+        assert audit[0].details["worker_version"] == "test"
+        assert audit[0].details["schema_validated"] is True
 
     ai_evaluation_service.process_evaluation_job(job_id)
 
     with TestSessionLocal() as db:
         job = db.get(EvaluationJob, job_id)
         assert job is not None and job.evaluation is not None
-        audit = [
-            item for item in job.evaluation.feedback_items
-            if item.kind == "remote_ai_auto_release"
-        ]
-        assert len(audit) == 1
+        assert (
+            len(
+                [
+                    item
+                    for item in job.evaluation.feedback_items
+                    if item.kind == "remote_ai_assessment"
+                ]
+            )
+            == 1
+        )
+
+    teacher_headers = _headers(TEST_TEACHER_EMAIL)
+    student_headers = _headers(TEST_STUDENT_EMAIL, "student")
+    private_before_publish = client.get(
+        f"/api/v1/student/submissions/{submission_id}",
+        headers=student_headers,
+    )
+    assert private_before_publish.status_code == 200
+    assert private_before_publish.json()["status"] == "submitted"
+    assert private_before_publish.json()["marks_obtained"] is None
+
+    approved = client.post(
+        f"/api/v1/evaluations/{evaluation_id}/approve",
+        headers=teacher_headers,
+        json={
+            "marks_obtained": "8.00",
+            "teacher_feedback": "Reviewed and approved.",
+            "question_marks": {"q1": "8.00"},
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["review_status"] == "approved"
+    still_private = client.get(
+        f"/api/v1/student/submissions/{submission_id}",
+        headers=student_headers,
+    )
+    assert still_private.json()["status"] == "submitted"
+    assert still_private.json()["marks_obtained"] is None
+
+    published = client.post(
+        f"/api/v1/evaluations/{evaluation_id}/publish",
+        headers=teacher_headers,
+    )
+    assert published.status_code == 200, published.text
+    assert published.json()["status"] == "graded"
+    released = client.get(
+        f"/api/v1/student/submissions/{submission_id}",
+        headers=student_headers,
+    )
+    assert released.json()["status"] == "graded"
+    assert released.json()["marks_obtained"] == "8.00"
 
 
 def test_needs_review_result_is_audited_without_publishing(monkeypatch):
@@ -411,10 +469,79 @@ def test_needs_review_result_is_audited_without_publishing(monkeypatch):
         assert job.status == "completed"
         assert job.evaluation is not None
         assert job.evaluation.review_status == "pending"
+        assert job.evaluation.suggested_total is None
+        assert job.evaluation.approved_by is None
+        assert job.evaluation.approved_at is None
+        assert job.evaluation.approved_marks is None
+        assert job.evaluation.teacher_feedback is None
         audit = next(
-            item for item in job.evaluation.feedback_items if item.kind == "remote_ai_auto_release"
+            item for item in job.evaluation.feedback_items if item.kind == "remote_ai_assessment"
         )
         assert audit.details["release_status"] == "needs_review"
+        assert audit.details["approval_required"] is True
+        assert audit.details["grade_published"] is False
+
+
+def test_invalid_remote_protocol_response_fails_without_creating_evaluation(monkeypatch):
+    _, submission_id, _, _ = _create_submission()
+    job_id = _run_job_with_remote_response(
+        monkeypatch,
+        submission_id,
+        RemoteAIProtocolError("worker returned invalid evaluation data"),
+    )
+
+    with TestSessionLocal() as db:
+        submission = db.get(Submission, submission_id)
+        job = db.get(EvaluationJob, job_id)
+        assert submission is not None and job is not None
+        assert submission.status == "submitted"
+        assert submission.marks_obtained is None
+        assert job.status == "failed"
+        assert job.error_summary == "REMOTE_AI_INVALID_RESPONSE"
+        assert job.evaluation is None
+
+
+def test_simulated_evaluation_is_explicit_and_does_not_load_real_models(monkeypatch):
+    _, submission_id, _, _ = _create_submission()
+    job_id = _create_job(submission_id)
+    monkeypatch.setattr(ai_evaluation_service, "SessionLocal", TestSessionLocal)
+    monkeypatch.setattr(
+        ai_evaluation_service,
+        "get_settings",
+        lambda: Settings(ai_evaluation_mode="simulated", remote_ai_enabled=True),
+    )
+    monkeypatch.setattr(
+        ai_evaluation_service,
+        "create_pipeline",
+        lambda: pytest.fail("Simulated mode must not load a real AI pipeline."),
+    )
+
+    ai_evaluation_service.process_evaluation_job(job_id)
+
+    with TestSessionLocal() as db:
+        submission = db.get(Submission, submission_id)
+        job = db.get(EvaluationJob, job_id)
+        assert submission is not None and job is not None
+        assert submission.status == "submitted"
+        assert submission.marks_obtained is None
+        assert job.status == "completed"
+        assert job.evaluation is not None
+        evaluation = job.evaluation
+        assert evaluation.model_name == "Simulated AI Evaluation"
+        assert evaluation.model_version == "demo-deterministic-v1"
+        assert evaluation.review_status == "pending"
+        assert evaluation.approved_by is None
+        assert evaluation.approved_at is None
+        assert evaluation.approved_marks is None
+        assert evaluation.teacher_feedback is None
+        simulated_audit = next(
+            item
+            for item in evaluation.feedback_items
+            if item.kind == "simulated_ai_evaluation"
+        )
+        assert simulated_audit.details["provider"] == "simulated"
+        assert simulated_audit.details["live_ai_ran"] is False
+        assert "Real AI inference is disabled" in simulated_audit.message
 
 
 def test_submission_persists_and_queues_remote_evaluation_when_enabled(monkeypatch):

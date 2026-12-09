@@ -158,6 +158,41 @@ def test_ocr_resources_are_released_before_evaluator_runs() -> None:
     assert events == ["ocr_released", "evaluator_released"]
 
 
+def test_pipeline_can_retain_models_between_remote_jobs() -> None:
+    events = []
+
+    class ClosingRecognizer:
+        def close(self):
+            events.append("ocr_released")
+
+    class ClosingEvaluator:
+        def evaluate(self, question, answer):
+            return _Evaluator().evaluate(question, answer)
+
+        def close(self):
+            events.append("evaluator_released")
+
+    pipeline = EvaluationPipeline(
+        recognizer=ClosingRecognizer(),
+        evaluator=ClosingEvaluator(),
+        keep_models_loaded=True,
+    )
+    request = EvaluationRequest(
+        submission_id="submission-1",
+        submission_text="1. supported response",
+        files=[],
+        questions=(QuestionInput("q1", "First question", 5),),
+        assignment_total_marks=5,
+    )
+
+    result = pipeline.evaluate(request)
+
+    assert result.suggested_total == 2
+    assert events == []
+    pipeline.close()
+    assert events == ["ocr_released", "evaluator_released"]
+
+
 def test_multi_question_segmentation_does_not_guess_unlabeled_answers() -> None:
     questions = (
         QuestionInput("q1", "First question", 5),

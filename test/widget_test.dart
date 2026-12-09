@@ -1,18 +1,17 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
-import 'package:academix/app/academix_app.dart';
+import 'package:academix/features/authentication/screens/auth_screens.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('Academix loads the login screen', (WidgetTester tester) async {
-    await tester.pumpWidget(const AcademixApp());
+  testWidgets('active app splash screen renders the AcademiX brand', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(home: SplashScreen(onComplete: () {})),
+    );
 
-    expect(find.text('Welcome back'), findsOneWidget);
-    expect(find.text('Sign In'), findsOneWidget);
+    expect(find.text('AcademiX'), findsOneWidget);
+    expect(find.text('AI-Powered Academic Platform'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

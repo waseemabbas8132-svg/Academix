@@ -17,11 +17,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.v1.routes.auth import (
-    DEMO_USERS,
     UserPublic,
     _current_user_from_token,
     require_role,
 )
+from app.models.user import User
 from app.core.config import get_settings
 from app.database.session import get_db
 from app.models.assignment import Assignment
@@ -114,19 +114,20 @@ def _submission_response(
     assignment: Assignment,
     *,
     include_student_name: bool = False,
+    db: Session | None = None,
 ) -> SubmissionResponse:
-    student_name = (
-        next(
-            (
-                user["name"]
-                for email, user in DEMO_USERS.items()
-                if user["id"] == submission.student_id or email == submission.student_id
-            ),
-            None,
-        )
-        if include_student_name
-        else None
-    )
+    student_name = None
+    if include_student_name:
+        if db is not None:
+            student = db.scalar(
+                select(User).where(
+                    (User.id == submission.student_id)
+                    | (User.email == submission.student_id)
+                )
+            )
+            student_name = student.full_name if student is not None else None
+        if student_name is None:
+            student_name = submission.student_id.split("@")[0].replace(".", " ").title()
     return SubmissionResponse(
         id=submission.id,
         assignment_id=submission.assignment_id,
@@ -424,6 +425,7 @@ def list_assignment_submissions_for_teacher(
             submission,
             assignment,
             include_student_name=True,
+            db=db,
         )
         for submission in submissions
     ]
@@ -468,6 +470,7 @@ def grade_submission(
         submission,
         assignment,
         include_student_name=True,
+        db=db,
     )
 
 

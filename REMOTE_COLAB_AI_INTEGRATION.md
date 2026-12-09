@@ -8,11 +8,30 @@ tests with mocked remote responses. Do not describe remote inference as
 operational until the authenticated health and evaluation checks have completed
 against the actual worker.
 
-Remote grading is disabled by default. When enabled, only a fully validated,
-question-complete result with non-empty extracted text and evidence-grounded
-answers is automatically released. Any failed request or unscorable result
-leaves the submission intact and either marks its persisted evaluation job
-failed or records a completed result requiring teacher review.
+The checked-in Colab runbook is
+[notebooks/Academix_Remote_AI_Colab.ipynb](./notebooks/Academix_Remote_AI_Colab.ipynb).
+It installs the existing AI engine, caches and warms the configured TrOCR model,
+starts Ollama and the existing authenticated worker, and opens an HTTPS tunnel.
+It has not been run against a live Colab runtime in this session.
+
+On the 2026-12-06 acceptance attempt, Colab was reachable but showed **Sign
+in**; no authenticated runtime or Colab Secrets were available. The local
+backend configuration still had remote AI disabled and no worker URL/token,
+and port 8000 was not listening. No live health check, inference, or grade
+workflow was performed, and no existing data or grades were changed.
+
+At the final local verification, `REMOTE_AI_ENABLED` was false and neither a
+worker URL nor token was configured. A live evaluation request used the local
+path and stopped before inference because 1.21 GiB was available against the
+8 GiB TrOCR safety requirement. No OCR or grading result was produced.
+
+Remote grading is disabled by default. When enabled, a fully validated result
+is stored as a provisional assessment and remains pending teacher review. AI
+inference never publishes an official student grade. A teacher must explicitly
+approve the assessment and publish the final grade through the existing review
+workflow. Any failed request or unscorable result leaves the submission intact
+and either marks its persisted evaluation job failed or records a result
+requiring teacher review.
 
 ## Architecture
 
@@ -28,25 +47,29 @@ failed or records a completed result requiring teacher review.
    and the durable evaluation job ID as its idempotency key.
 4. The worker applies the existing extraction and evaluation pipeline.
    TrOCR selects CUDA when PyTorch reports it available; Ollama is left to
-   select available GPU layers on the worker. The local backend's existing
-   CPU-only Ollama default is unchanged.
+   select available GPU layers on the worker. The serialized remote worker
+   retains loaded models between jobs; the local backend's existing resource
+   release behavior is unchanged. Resource errors return an unavailable
+   response without generating marks.
 5. Backend validation checks submission and assignment identity, schema
    version, exact rubric-question coverage, maxima, finite bounded marks,
    evidence, total arithmetic, and assignment maximum.
-6. On a publishable result, the backend writes extracted segments, evaluation
-   data, the release audit, and the final submission grade in one transaction.
-   The submission row is locked and already-graded work is never overwritten.
-7. When a result is incomplete or needs review, the AI evaluation remains
-   pending and no official grade is written. Worker/network/schema errors mark
-   the job failed; the saved original submission is retained.
+6. On a valid result, the backend writes extracted segments, provisional
+   question marks, feedback, and an audit record in one transaction. The
+   evaluation remains pending; no official submission marks or grade status
+   are written by inference.
+7. A teacher separately approves or edits the marks and publishes the grade.
+   When a result is incomplete or needs review, it remains pending for teacher
+   review. Worker/network/schema errors mark the job failed; the saved
+   original submission is retained.
 
 The current job state machine uses `pending`, `processing`, `completed`, and
-`failed`. A completed but unpublishable AI response is recorded as a pending
-teacher evaluation plus an `EvaluationFeedback` audit item with
-`kind=remote_ai_auto_release` and `release_status=needs_review`. Successful
-automatic releases use `release_status=released`, `approved_by=remote-ai-worker`,
-and the approved/released marks on the existing evaluation and submission
-records.
+`failed`. A completed validated AI response is recorded as a pending teacher
+evaluation plus an `EvaluationFeedback` audit item with
+`kind=remote_ai_assessment` and `release_status=awaiting_teacher_approval`.
+Invalid or incomplete results use `release_status=needs_review`. Neither status
+publishes a grade. The teacher approval and publication endpoints are the only
+grade-release path for these AI assessments.
 
 ## Environment variables
 
@@ -55,21 +78,27 @@ Configure these only in the backend process environment or its private
 
 | Variable | Required | Meaning |
 |---|---:|---|
-| `REMOTE_AI_ENABLED` | Yes | Enable remote evaluation and automatic release; defaults to `false` |
-| `REMOTE_AI_BASE_URL` | Yes when enabled | HTTPS worker base URL, e.g. `https://worker.example.net`; HTTP is allowed only on loopback for local testing |
-| `REMOTE_AI_API_TOKEN` | Yes when enabled | Shared bearer token, minimum 32 characters; keep private |
+| `REMOTE_AI_ENABLED` | Yes | Enable remote evaluation; grades still require teacher approval and publication; defaults to `false` |
+| `REMOTE_AI_URL` | Yes when enabled | HTTPS worker base URL, e.g. `https://worker.example.net`; HTTP is allowed only on loopback for local testing |
+| `REMOTE_AI_TOKEN` | Yes when enabled | Shared bearer token, minimum 32 characters; keep private |
 | `REMOTE_AI_TIMEOUT_SECONDS` | Yes when enabled | Per-attempt request timeout; defaults to 180 seconds |
+
+The backend continues to accept the legacy `REMOTE_AI_BASE_URL` and
+`REMOTE_AI_API_TOKEN` names as aliases. The worker likewise accepts
+`REMOTE_AI_API_TOKEN` as a legacy alias for `REMOTE_AI_TOKEN`. If both a
+canonical name and its legacy alias are set, the canonical name takes
+precedence. `.env.example` uses the canonical names.
 
 The backend retries transport errors and 5xx responses up to two additional
 times with the same idempotency key. The configured timeout applies to each
-attempt, so worst-case time can exceed one timeout interval. Retries do not
-cause duplicate publication: processing jobs are claimed once, each job has
-one evaluation record, and grade publication is guarded by a database row lock
-and already-graded check.
+attempt, so worst-case time can exceed one timeout interval. Processing jobs
+are claimed once and each job has one evaluation record. Grade release is
+separate and uses the existing teacher-controlled publication checks.
 
 The worker also reads:
 
-- `REMOTE_AI_API_TOKEN` — same secret as the backend
+- `REMOTE_AI_TOKEN` — same secret as the backend; `REMOTE_AI_API_TOKEN` remains
+  an accepted legacy alias
 - `REMOTE_AI_GRADING_MODEL` — defaults to `qwen2.5:3b`
 - `AI_OLLAMA_BASE_URL` — defaults to loopback `http://127.0.0.1:11434`
 - `AI_OCR_MODEL` — defaults to `microsoft/trocr-base-handwritten`
@@ -85,7 +114,7 @@ detects less than 8 GiB available. Do not disable or bypass this guard.
 Both worker endpoints require:
 
 ```http
-Authorization: Bearer <REMOTE_AI_API_TOKEN>
+Authorization: Bearer <REMOTE_AI_TOKEN>
 ```
 
 ### Health
@@ -106,7 +135,7 @@ models or prove that GPU inference is available:
 Headers:
 
 ```http
-Authorization: Bearer <REMOTE_AI_API_TOKEN>
+Authorization: Bearer <REMOTE_AI_TOKEN>
 Idempotency-Key: <persisted Academix evaluation job ID>
 ```
 
@@ -169,73 +198,51 @@ The contract implementation is shared in
 
 - A Colab runtime with a Tesla T4 (or compatible CUDA GPU), sufficient free
   host RAM for the 8 GiB inference guard, and GPU-compatible PyTorch.
-- The private Academix `ai-engine` source and its dependencies.
+- The existing Academix `ai-engine` source and its dependencies. The notebook
+  accepts a ZIP containing the `ai-engine` folder.
 - A local Ollama installation with `qwen2.5:3b` downloaded.
 - A verified/local cached `microsoft/trocr-base-handwritten` checkpoint and
   processor. The worker uses local-only model loading.
 - A secure HTTPS tunnel from the backend to the Colab worker. Do not publish an
   unauthenticated port or put the token in a notebook cell output.
-- Store `REMOTE_AI_API_TOKEN` in Colab Secrets and the backend secret store.
+- Store `REMOTE_AI_TOKEN` and `NGROK_AUTHTOKEN` in Colab Secrets; keep the AI
+  token in the backend's private environment.
   Generate a fresh random value of at least 32 characters for the deployment.
 
 ## Startup commands
 
 ### Colab worker
 
-From the Colab environment after placing the repository at `/content/academix`:
+Use [notebooks/Academix_Remote_AI_Colab.ipynb](./notebooks/Academix_Remote_AI_Colab.ipynb):
 
-```bash
-cd /content/academix/ai-engine
-python -m pip install -e ".[ocr,worker]"
-```
+1. Open the notebook in Google Colab and select a GPU runtime.
+2. Add Colab Secrets `REMOTE_AI_TOKEN` (at least 32 characters) and
+   `NGROK_AUTHTOKEN`; grant the notebook access.
+3. From the repository root in PowerShell, create an archive of only the
+   runtime packages. This excludes datasets, checkpoints, and local caches:
 
-Confirm Colab's PyTorch sees the GPU and the model files are present before
-starting:
+   ```powershell
+   $source = @('ai-engine\pyproject.toml', 'ai-engine\academix_ai', 'ai-engine\evaluation', 'ai-engine\inference', 'ai-engine\preprocessing')
+   Compress-Archive -Path $source -DestinationPath ai-engine.zip
+   ```
 
-```bash
-python -c "import torch; print('cuda_available=', torch.cuda.is_available()); print('device=', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
-python -c "from transformers import TrOCRProcessor, VisionEncoderDecoderModel; n='microsoft/trocr-base-handwritten'; TrOCRProcessor.from_pretrained(n, local_files_only=True); VisionEncoderDecoderModel.from_pretrained(n, local_files_only=True); print('TrOCR cache ready')"
-nvidia-smi
-```
-
-If Colab's preinstalled PyTorch was replaced with a CPU-only build, restore a
-CUDA-compatible PyTorch build for that runtime before continuing. Do not claim
-GPU inference based only on the allocated hardware; verify both
-`torch.cuda.is_available()` and Ollama's loaded-model GPU allocation.
-
-Set secrets without printing their values:
-
-```python
-import os
-from google.colab import userdata
-os.environ["REMOTE_AI_API_TOKEN"] = userdata.get("REMOTE_AI_API_TOKEN")
-os.environ["AI_OLLAMA_BASE_URL"] = "http://127.0.0.1:11434"
-os.environ["REMOTE_AI_GRADING_MODEL"] = "qwen2.5:3b"
-```
-
-In a persistent Colab terminal, install/start Ollama and download the model:
-
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-ollama pull qwen2.5:3b
-OLLAMA_HOST=127.0.0.1:11434 ollama serve
-```
-
-In another terminal, confirm the Ollama model and start the authenticated API:
-
-```bash
-ollama list
-cd /content/academix/ai-engine
-python -m uvicorn academix_ai.remote_worker:app --host 0.0.0.0 --port 8081
-```
-
-Expose port 8081 only through a TLS tunnel configured for the backend. The
-worker still requires its bearer token on `/health` and `/v1/evaluate`.
+4. Run notebook cells in order. It installs `.[ocr,worker]`, downloads the
+   configured TrOCR checkpoint into cache, checks the 8 GiB guard, starts
+   Ollama with `qwen2.5:3b`, warms the worker's single cached OCR model, and
+   starts `academix_ai.remote_worker:app` on port 8000.
+5. The notebook opens an HTTPS ngrok tunnel to port 8000 and checks
+   authenticated local and public `/health`. Copy the printed base URL into
+   the backend environment. The health check confirms liveness only; it does
+   not verify OCR or grading inference.
 
 ### Academix backend
 
 In `backend/.env`, set the four `REMOTE_AI_*` values and ensure the existing
-`DATABASE_URL`, `SECRET_KEY`, and upload storage settings are configured. Then:
+`DATABASE_URL`, `SECRET_KEY`, and upload storage settings are configured. Use
+the same token as the Colab `REMOTE_AI_TOKEN` secret. The backend keeps this
+token server-side; never pass it to Flutter. For cold-start and multi-page
+documents, a timeout such as 900 seconds may be needed because the configured
+timeout applies to each attempt.
 
 ```powershell
 cd C:\Users\SUNNY.COMPUTERS\academix\backend
@@ -266,9 +273,21 @@ Run the integration tests from `backend/`:
 
 The tests cover authenticated health, successful contract calls, timeout
 retries, invalid JSON, empty OCR, out-of-range marks, wrong submission
-association, worker request deduplication, automatic publication, safe
-needs-review behavior, and post-commit enqueueing. They use mocked worker
-responses and do not modify real student grades.
+association, worker request deduplication, no automatic publication, teacher
+approval and publication, grade privacy before publication, safe needs-review
+behavior, and post-commit enqueueing. They use mocked worker responses and
+isolated test data; they do not modify real student grades.
+
+The AI-engine worker endpoint tests can also be run directly:
+
+```powershell
+cd ..\ai-engine
+..\.venv\Scripts\python.exe -m pytest -q tests\test_remote_worker.py tests\test_pipeline.py
+```
+
+These tests verify bearer authentication, multipart file handling,
+idempotency, safe resource-error responses, and the worker's model-retention
+policy using test doubles. They are not live Colab inference tests.
 
 Run the full backend suite:
 
@@ -292,17 +311,28 @@ inference.
 
 ## Known limitations
 
-- No live Colab worker was available during implementation; remote inference
-  and T4 execution remain **unverified**.
+- No live Colab worker was available during final verification; remote
+  inference and T4 execution remain **unverified**. FastAPI and PostgreSQL
+  were available locally, but the worker URL/token were not configured.
+- The notebook has been prepared but not executed against Colab. In particular,
+  actual OCR, Qwen evaluation, GPU allocation for Ollama, and the complete
+  teacher review workflow remain unverified until a synthetic instructor-owned
+  handwritten submission is processed and reviewed.
 - Colab runtimes and tunnel URLs are ephemeral. Update the backend base URL
   when the tunnel changes; failed jobs retain submissions and can be retried
   through the existing teacher evaluation retry workflow.
+- The remote worker keeps loaded models between serialized requests for
+  efficiency. On a recognized memory/model failure it attempts resource
+  cleanup and returns an unavailable response; the existing RAM guard remains
+  enabled.
 - Worker idempotency response caching is in-process and bounded to 500 recent
   keys. It is lost on worker restart; durable duplicate-grade prevention is
   enforced by Academix's PostgreSQL job and submission checks.
 - Retry timeout is per HTTP attempt, not a single overall wall-clock deadline.
 - The OCR model has not been fine-tuned here, and this integration does not
   claim OCR accuracy or AI grading accuracy.
-- Automatic release requires all result validation gates. Low-confidence OCR,
-  ambiguous question mapping, missing text, missing rubric answers/evidence,
-  invalid model output, or any mismatch must remain ungraded for teacher review.
+- Grade release remains teacher-controlled: even a validated AI assessment is
+  provisional until an authorized teacher approves and publishes it.
+  Low-confidence OCR, ambiguous question mapping, missing text, missing rubric
+  answers/evidence, invalid model output, or any mismatch must remain
+  ungraded for teacher review.

@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from conftest import TEST_PASSWORD, TEST_STUDENT_EMAIL, TEST_TEACHER_EMAIL
 
 client = TestClient(app)
 
@@ -8,7 +9,7 @@ client = TestClient(app)
 def test_teacher_creates_class() -> None:
     teacher_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+        json={"email": TEST_TEACHER_EMAIL, "password": TEST_PASSWORD},
     )
     token = teacher_login.json()["token"]
 
@@ -26,14 +27,14 @@ def test_teacher_creates_class() -> None:
 
     assert response.status_code == 201
     assert response.json()["name"] == "Biology 101"
-    assert response.json()["teacher_id"] == "teacher@academix.app"
+    assert response.json()["teacher_id"] == TEST_TEACHER_EMAIL
     assert response.json()["class_code"]
 
 
 def test_teacher_lists_only_their_classes() -> None:
     teacher_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+        json={"email": TEST_TEACHER_EMAIL, "password": TEST_PASSWORD},
     )
     token = teacher_login.json()["token"]
 
@@ -50,13 +51,13 @@ def test_teacher_lists_only_their_classes() -> None:
     response = client.get("/api/v1/classes", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
     assert len(response.json()) >= 1
-    assert all(item["teacher_id"] == "teacher@academix.app" for item in response.json())
+    assert all(item["teacher_id"] == TEST_TEACHER_EMAIL for item in response.json())
 
 
 def test_teacher_cannot_modify_another_teachers_class() -> None:
     teacher_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+        json={"email": TEST_TEACHER_EMAIL, "password": TEST_PASSWORD},
     )
     token = teacher_login.json()["token"]
     class_response = client.post(
@@ -68,7 +69,7 @@ def test_teacher_cannot_modify_another_teachers_class() -> None:
 
     student_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": TEST_STUDENT_EMAIL, "password": TEST_PASSWORD},
     )
     student_token = student_login.json()["token"]
 
@@ -84,7 +85,7 @@ def test_teacher_cannot_modify_another_teachers_class() -> None:
 def test_student_joins_with_valid_code() -> None:
     teacher_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+        json={"email": TEST_TEACHER_EMAIL, "password": TEST_PASSWORD},
     )
     class_response = client.post(
         "/api/v1/classes",
@@ -95,7 +96,7 @@ def test_student_joins_with_valid_code() -> None:
 
     student_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": TEST_STUDENT_EMAIL, "password": TEST_PASSWORD},
     )
     response = client.post(
         "/api/v1/classes/join",
@@ -104,13 +105,13 @@ def test_student_joins_with_valid_code() -> None:
     )
 
     assert response.status_code == 201
-    assert response.json()["student_id"] == "student@academix.app"
+    assert response.json()["student_id"] == TEST_STUDENT_EMAIL
 
 
 def test_invalid_class_code_is_rejected() -> None:
     student_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": TEST_STUDENT_EMAIL, "password": TEST_PASSWORD},
     )
     response = client.post(
         "/api/v1/classes/join",
@@ -124,7 +125,7 @@ def test_invalid_class_code_is_rejected() -> None:
 def test_duplicate_enrollment_is_rejected() -> None:
     teacher_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+        json={"email": TEST_TEACHER_EMAIL, "password": TEST_PASSWORD},
     )
     class_response = client.post(
         "/api/v1/classes",
@@ -135,7 +136,7 @@ def test_duplicate_enrollment_is_rejected() -> None:
 
     student_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": TEST_STUDENT_EMAIL, "password": TEST_PASSWORD},
     )
     student_token = student_login.json()["token"]
     client.post(
@@ -156,7 +157,7 @@ def test_duplicate_enrollment_is_rejected() -> None:
 def test_student_cannot_create_classes() -> None:
     student_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": TEST_STUDENT_EMAIL, "password": TEST_PASSWORD},
     )
     response = client.post(
         "/api/v1/classes",
@@ -170,7 +171,7 @@ def test_student_cannot_create_classes() -> None:
 def test_teacher_cannot_join_classes_as_student() -> None:
     teacher_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+        json={"email": TEST_TEACHER_EMAIL, "password": TEST_PASSWORD},
     )
     class_response = client.post(
         "/api/v1/classes",
@@ -189,7 +190,7 @@ def test_teacher_cannot_join_classes_as_student() -> None:
 def test_archived_class_cannot_be_joined() -> None:
     teacher_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+        json={"email": TEST_TEACHER_EMAIL, "password": TEST_PASSWORD},
     )
     token = teacher_login.json()["token"]
     class_response = client.post(
@@ -203,7 +204,7 @@ def test_archived_class_cannot_be_joined() -> None:
 
     student_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": TEST_STUDENT_EMAIL, "password": TEST_PASSWORD},
     )
     response = client.post(
         "/api/v1/classes/join",
@@ -217,7 +218,7 @@ def test_archived_class_cannot_be_joined() -> None:
 def test_student_can_leave_a_class() -> None:
     teacher_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "teacher@academix.app", "password": "password123"},
+        json={"email": TEST_TEACHER_EMAIL, "password": TEST_PASSWORD},
     )
     class_response = client.post(
         "/api/v1/classes",
@@ -228,7 +229,7 @@ def test_student_can_leave_a_class() -> None:
 
     student_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "student@academix.app", "password": "password123"},
+        json={"email": TEST_STUDENT_EMAIL, "password": TEST_PASSWORD},
     )
     student_token = student_login.json()["token"]
     client.post(

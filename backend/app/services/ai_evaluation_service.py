@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import threading
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -264,7 +265,7 @@ def _remote_result(
             )
         )
 
-    publishable = (
+    review_ready = (
         response.evaluation_status == "completed"
         and response.schema_validated
         and bool(response.extracted_text.strip())
@@ -272,7 +273,7 @@ def _remote_result(
         and all(score.suggested_marks is not None and not score.needs_review for score in scores)
         and bool(response.feedback.strip())
     )
-    if publishable:
+    if review_ready:
         calculated_total = sum(
             (
                 Decimal(str(score.suggested_marks))
@@ -303,12 +304,12 @@ def _remote_result(
     )
     evaluation = EvaluationResult(
         questions=tuple(scores),
-        suggested_total=float(response.total_marks) if publishable else None,
+        suggested_total=float(response.total_marks) if review_ready else None,
         maximum_marks=float(response.maximum_marks),
         confidence=min((score.confidence for score in scores), default=0.0),
         explanation=response.feedback,
         feedback=response.feedback,
-        needs_review=not publishable,
+        needs_review=not review_ready,
         model_name=response.model_info.grading_model,
         model_version=f"remote-worker-{response.model_info.worker_version}",
         warnings=tuple(response.warnings),
@@ -318,7 +319,7 @@ def _remote_result(
             "evaluation_status": response.evaluation_status,
         },
     )
-    return extracted, evaluation, publishable
+    return extracted, evaluation, review_ready
 
 
 def _failure_summary(error: Exception) -> str:
@@ -396,6 +397,77 @@ def _compare_with_peers(
     ]
 
 
+def _simulated_evaluation(snapshot: dict[str, Any]):
+    submission_id = str(snapshot["submission_id"])
+    digest = hashlib.sha256(submission_id.encode("utf-8")).digest()
+    questions = []
+    total = Decimal("0")
+    maximum = Decimal("0")
+    from academix_ai.contracts import (
+        EvaluationResult,
+        ExtractedDocument,
+        QuestionScore,
+        TextSegment,
+    )
+
+    for index, question in enumerate(snapshot["questions"]):
+        question_maximum = Decimal(str(question.max_marks))
+        maximum += question_maximum
+        ratio = (68 + digest[index % len(digest)] % 18) / 100
+        marks = (question_maximum * Decimal(str(ratio))).quantize(Decimal("0.01"))
+        total += marks
+        questions.append(
+            QuestionScore(
+                question_id=question.question_id,
+                suggested_marks=float(marks),
+                max_marks=float(question_maximum),
+                confidence=0.72,
+                explanation=(
+                    "Demo-generated provisional score based on the assignment rubric. "
+                    "No handwriting OCR or real AI inference was performed."
+                ),
+                feedback=(
+                    "Simulated feedback: review this answer against the stated criteria "
+                    "and adjust the marks before publication."
+                ),
+                evidence=("Simulated sample text only",),
+                needs_review=True,
+            )
+        )
+
+    segments = tuple(
+        TextSegment(
+            text=(
+                f"SIMULATED SAMPLE TEXT for rubric question {question.question_id}: "
+                "This is demo-generated placeholder text, not OCR output."
+            ),
+            page_number=index + 1,
+            source="simulated_demo",
+            confidence=None,
+            needs_review=True,
+        )
+        for index, question in enumerate(snapshot["questions"])
+    )
+    extracted = ExtractedDocument(
+        segments=segments,
+        warnings=("Real AI inference is disabled in demo mode.",),
+    )
+    result = EvaluationResult(
+        questions=tuple(questions),
+        suggested_total=float(total),
+        maximum_marks=float(maximum),
+        confidence=0.72,
+        explanation="Simulated AI Evaluation: this is demo-generated provisional analysis.",
+        feedback="Demo-generated feedback. Real AI inference is disabled in demo mode.",
+        needs_review=True,
+        model_name="Simulated AI Evaluation",
+        model_version="demo-deterministic-v1",
+        warnings=("Real AI inference is disabled in demo mode.",),
+        metadata={"provider": "simulated", "live_ai_ran": False},
+    )
+    return extracted, result
+
+
 def process_evaluation_job(job_id: str) -> None:
     with _processing_limit:
         snapshot = None
@@ -408,10 +480,16 @@ def process_evaluation_job(job_id: str) -> None:
             from academix_ai.contracts import QuestionInput
             from inference.evaluation_pipeline import EvaluationRequest
 
-            remote_enabled = get_settings().remote_ai_enabled
-            remote_publishable = False
+            evaluation_settings = get_settings()
+            mode = evaluation_settings.ai_evaluation_mode.strip().lower()
+            if mode not in {"simulated", "real"}:
+                mode = "simulated"
+            remote_enabled = mode == "real" and evaluation_settings.remote_ai_enabled
+            remote_review_ready = False
             remote_response: RemoteEvaluationResponse | None = None
-            if remote_enabled:
+            if mode == "simulated":
+                extracted, result = _simulated_evaluation(snapshot)
+            elif remote_enabled:
                 remote_files = [
                     (
                         filename,
@@ -425,7 +503,7 @@ def process_evaluation_job(job_id: str) -> None:
                     files=remote_files,
                     idempotency_key=job_id,
                 )
-                extracted, result, remote_publishable = _remote_result(
+                extracted, result, remote_review_ready = _remote_result(
                     remote_response,
                     snapshot,
                 )
@@ -484,7 +562,7 @@ def process_evaluation_job(job_id: str) -> None:
                     job.updated_at = datetime.now(UTC)
                     db.commit()
                     return
-                if remote_publishable and (
+                if remote_review_ready and (
                     current_submission.status == "graded"
                     or current_submission.marks_obtained is not None
                 ):
@@ -557,28 +635,55 @@ def process_evaluation_job(job_id: str) -> None:
                     )
                     for warning in result.warnings
                 )
-                peer_feedback = _compare_with_peers(
-                    db,
-                    assignment_id=snapshot["assignment_id"],
-                    submission_id=snapshot["submission_id"],
-                    current_text=extracted.text,
-                )
-                for finding in peer_feedback:
-                    finding.evaluation_id = evaluation.id
-                db.add_all(peer_feedback)
+                if mode == "simulated":
+                    db.add(
+                        EvaluationFeedback(
+                            evaluation_id=evaluation.id,
+                            kind="simulated_ai_evaluation",
+                            message=(
+                                "Simulated AI Evaluation — demo-generated feedback only. "
+                                "Real AI inference is disabled in demo mode."
+                            ),
+                            details={
+                                "provider": "simulated",
+                                "live_ai_ran": False,
+                                "ocr_output": "not_available",
+                            },
+                        )
+                    )
+                if mode == "real":
+                    peer_feedback = _compare_with_peers(
+                        db,
+                        assignment_id=snapshot["assignment_id"],
+                        submission_id=snapshot["submission_id"],
+                        current_text=extracted.text,
+                    )
+                    for finding in peer_feedback:
+                        finding.evaluation_id = evaluation.id
+                    db.add_all(peer_feedback)
                 if remote_enabled:
                     if remote_response is None:
                         raise RuntimeError("Remote evaluation response was not retained.")
                     db.add(
                         EvaluationFeedback(
                             evaluation_id=evaluation.id,
-                            kind="remote_ai_auto_release",
-                            message="Remote AI result requires teacher review; no grade was released.",
+                            kind="remote_ai_assessment",
+                            message=(
+                                "Remote AI result is provisional and requires teacher review. "
+                                "No grade was released."
+                            ),
                             details={
-                                "release_status": "needs_review",
+                                "release_status": (
+                                    "needs_review"
+                                    if result.needs_review
+                                    else "awaiting_teacher_approval"
+                                ),
+                                "approval_required": True,
+                                "grade_published": False,
                                 "idempotency_key": job_id,
                                 "worker_version": remote_response.model_info.worker_version,
                                 "schema_validated": remote_response.schema_validated,
+                                "evaluation_status": remote_response.evaluation_status,
                             },
                         )
                     )

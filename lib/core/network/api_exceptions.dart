@@ -10,32 +10,30 @@ class ApiException implements Exception {
 }
 
 class UnauthorizedException extends ApiException {
-  const UnauthorizedException({super.statusCode = 401, required super.message});
+  const UnauthorizedException({required super.message})
+    : super(statusCode: 401);
 }
 
 class ForbiddenException extends ApiException {
-  const ForbiddenException({super.statusCode = 403, required super.message});
+  const ForbiddenException({required super.message}) : super(statusCode: 403);
 }
 
 class NotFoundException extends ApiException {
-  const NotFoundException({super.statusCode = 404, required super.message});
+  const NotFoundException({required super.message}) : super(statusCode: 404);
 }
 
 class ConflictException extends ApiException {
-  const ConflictException({super.statusCode = 409, required super.message});
+  const ConflictException({required super.message}) : super(statusCode: 409);
 }
 
 class ValidationException extends ApiException {
-  const ValidationException({
-    required super.statusCode,
-    required super.message,
-  });
+  const ValidationException({required super.message, super.statusCode});
 }
 
 class NetworkException extends ApiException {
-  const NetworkException({super.statusCode, required super.message});
+  const NetworkException({required super.message, super.statusCode});
 }
 
 class ServerException extends ApiException {
-  const ServerException({super.statusCode = 500, required super.message});
+  const ServerException({required super.message, super.statusCode});
 }

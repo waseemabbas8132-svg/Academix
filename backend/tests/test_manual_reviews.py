@@ -7,21 +7,10 @@ from PIL import Image
 import pymupdf
 from fastapi.testclient import TestClient
 from app.main import app
-from app.database.base import Base
 from app.services.review_workflow import deadline_status
-from conftest import test_engine
 from test_assignments import _login, _create_class, _create_assignment, _join_class, _publish, _submit
 
 client=TestClient(app)
-
-
-@pytest.fixture(autouse=True)
-def isolated():
-    Base.metadata.drop_all(test_engine)
-    Base.metadata.create_all(test_engine)
-    yield
-    Base.metadata.drop_all(test_engine)
-    Base.metadata.create_all(test_engine)
 
 
 def headers(token): return {'Authorization':f'Bearer {token}'}
@@ -164,7 +153,7 @@ def test_preview_pdf_pages_image_docx_corrupt_missing_and_access():
         assert rendered.headers['cache-control']=='private, no-store'
     assert client.get(f'{url}/pages/3',headers=headers(t)).status_code==404
     assert client.get(url,headers=headers(_login('intruder@school.test','student'))).status_code==404
-    assert client.get(url,headers=headers(_login('intruder@school.test','teacher'))).status_code==403
+    assert client.get(url,headers=headers(_login('teacher-intruder@school.test','teacher'))).status_code==403
     assert client.get(f['download_url'],headers=headers(t)).content==content
     corrupt=_submit(student,a['id'],files=[('files',('bad.pdf',b'%PDF-1.7\nbad','application/pdf'))]).json()['attachments'][0]
     assert client.get(f"/api/v1/files/{corrupt['id']}/preview",headers=headers(t)).status_code==422

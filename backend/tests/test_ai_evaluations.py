@@ -3,12 +3,10 @@ from decimal import Decimal
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-import pytest
 
 from academix_ai.contracts import TextSegment
 from app.api.v1.routes import ai_evaluations
-from app.core.security import create_access_token
-from app.database.base import Base
+from app.core.config import Settings
 from app.main import app
 from app.models.ai_evaluation import (
     AIEvaluation,
@@ -19,25 +17,18 @@ from app.models.ai_evaluation import (
 from app.models.assignment import Assignment
 from app.models.submission import Submission
 from app.services import ai_evaluation_service
-from conftest import TestSessionLocal, test_engine
+from conftest import (
+    TEST_STUDENT_EMAIL,
+    TEST_TEACHER_EMAIL,
+    TestSessionLocal,
+    login_test_user,
+)
 
 client = TestClient(app)
 
 
-@pytest.fixture(autouse=True)
-def isolate_ai_evaluation_database():
-    Base.metadata.drop_all(bind=test_engine)
-    Base.metadata.create_all(bind=test_engine)
-    yield
-    Base.metadata.drop_all(bind=test_engine)
-    Base.metadata.create_all(bind=test_engine)
-
-
-def _token(email: str = "teacher@academix.app", role: str | None = None) -> str:
-    return create_access_token(subject=email, role=role) if role else client.post(
-        "/api/v1/auth/login",
-        json={"email": email, "password": "password123"},
-    ).json()["token"]
+def _token(email: str = TEST_TEACHER_EMAIL, role: str = "teacher") -> str:
+    return login_test_user(client, email, role)
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -51,7 +42,7 @@ def test_extracted_answers_are_persisted_before_model_evaluation(monkeypatch) ->
         assert submission is not None
         job = EvaluationJob(
             submission_id=submission_id,
-            requested_by="teacher@academix.app",
+            requested_by=TEST_TEACHER_EMAIL,
             source_updated_at=submission.updated_at,
             rubric_updated_at=None,
             status="processing",
@@ -120,7 +111,7 @@ def _create_submission() -> tuple[str, str, str]:
         json={"is_published": True},
     )
     assert published.status_code == 200
-    student_token = _token("student@academix.app")
+    student_token = _token(TEST_STUDENT_EMAIL, "student")
     joined = client.post(
         "/api/v1/classes/join",
         headers=_headers(student_token),
@@ -148,7 +139,7 @@ def test_rubric_is_teacher_owned_and_not_visible_to_students() -> None:
         headers=_headers(teacher_token),
     )
     assert teacher_submissions.status_code == 200
-    assert teacher_submissions.json()[0]["student_name"] == "Demo Student"
+    assert teacher_submissions.json()[0]["student_name"] == "Backend Test User"
     student_submission = client.get(
         f"/api/v1/student/submissions/{submission_id}",
         headers=_headers(student_token),
@@ -186,7 +177,7 @@ def test_rubric_is_teacher_owned_and_not_visible_to_students() -> None:
     assert saved.status_code == 200, saved.text
     assert saved.json()["model_answer"] == "Teacher-only answer key."
 
-    another_teacher = _token("other.teacher@academix.app", "teacher")
+    another_teacher = _token("other.teacher@example.test", "teacher")
     denied = client.get(
         f"/api/v1/assignments/{assignment_id}/rubric",
         headers=_headers(another_teacher),
@@ -215,7 +206,7 @@ def test_rubric_is_teacher_owned_and_not_visible_to_students() -> None:
     assert "keywords" not in student_question["criteria"][0]
     assert "teacher_instructions" not in student_rubric.json()
 
-    nonmember_token = _token("another.student@academix.app", "student")
+    nonmember_token = _token("another.student@example.test", "student")
     nonmember_rubric = client.get(
         f"/api/v1/student/assignments/{assignment_id}/rubric",
         headers=_headers(nonmember_token),
@@ -270,7 +261,7 @@ def test_approval_is_provisional_until_teacher_publishes_official_grade() -> Non
         assert assignment is not None
         job = EvaluationJob(
             submission_id=submission.id,
-            requested_by="teacher@academix.app",
+            requested_by=TEST_TEACHER_EMAIL,
             source_updated_at=submission.updated_at,
             status="completed",
             attempt_count=1,
@@ -411,7 +402,7 @@ def test_saved_ai_question_marks_are_assignment_and_question_bounded() -> None:
         assert submission is not None
         job = EvaluationJob(
             submission_id=submission_id,
-            requested_by="teacher@academix.app",
+            requested_by=TEST_TEACHER_EMAIL,
             source_updated_at=submission.updated_at,
             status="completed",
             attempt_count=1,
@@ -469,7 +460,7 @@ def test_teacher_cannot_approve_another_teachers_evaluation() -> None:
         assert submission is not None
         job = EvaluationJob(
             submission_id=submission.id,
-            requested_by="teacher@academix.app",
+            requested_by=TEST_TEACHER_EMAIL,
             source_updated_at=submission.updated_at,
             status="completed",
             attempt_count=1,
@@ -505,7 +496,7 @@ def test_teacher_cannot_approve_another_teachers_evaluation() -> None:
         db.commit()
         evaluation_id = evaluation.id
 
-    other_teacher = _token("other.teacher@academix.app", "teacher")
+    other_teacher = _token("other.teacher@example.test", "teacher")
     response = client.post(
         f"/api/v1/evaluations/{evaluation_id}/approve",
         headers=_headers(other_teacher),
@@ -552,7 +543,7 @@ def test_worker_persists_extraction_and_provisional_question_results(monkeypatch
         assert submission is not None
         job = EvaluationJob(
             submission_id=submission.id,
-            requested_by="teacher@academix.app",
+            requested_by=TEST_TEACHER_EMAIL,
             source_updated_at=submission.updated_at,
             rubric_updated_at=datetime.fromisoformat(rubric.json()["updated_at"]),
             status="pending",
@@ -599,6 +590,11 @@ def test_worker_persists_extraction_and_provisional_question_results(monkeypatch
 
     monkeypatch.setattr(ai_evaluation_service, "create_pipeline", lambda: _Pipeline())
     monkeypatch.setattr(ai_evaluation_service, "SessionLocal", TestSessionLocal)
+    monkeypatch.setattr(
+        ai_evaluation_service,
+        "get_settings",
+        lambda: Settings(ai_evaluation_mode="real"),
+    )
     ai_evaluation_service.process_evaluation_job(job_id)
 
     with TestSessionLocal() as db:
@@ -611,7 +607,7 @@ def test_worker_persists_extraction_and_provisional_question_results(monkeypatch
         assert len(saved_job.extracted_answers) == 1
         assert saved_job.evaluation.question_evaluations[0].suggested_marks == Decimal("8")
 
-    student_token = _token("student@academix.app")
+    student_token = _token(TEST_STUDENT_EMAIL, "student")
     official = client.get(
         f"/api/v1/student/submissions/{submission_id}",
         headers=_headers(student_token),
@@ -654,7 +650,7 @@ def test_stale_submission_evaluation_cannot_be_approved() -> None:
         assert submission is not None
         job = EvaluationJob(
             submission_id=submission.id,
-            requested_by="teacher@academix.app",
+            requested_by=TEST_TEACHER_EMAIL,
             source_updated_at=submission.updated_at,
             status="completed",
             attempt_count=1,

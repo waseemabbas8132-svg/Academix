@@ -37,12 +37,14 @@ class EvaluationPipeline:
         max_pages: int = 30,
         max_total_bytes: int = 30 * 1024 * 1024,
         low_confidence_threshold: float = 0.6,
+        keep_models_loaded: bool = False,
     ) -> None:
         self.recognizer = recognizer or TrOCRHandwritingRecognizer()
         self.evaluator = evaluator or OllamaAnswerEvaluator()
         self.max_pages = max_pages
         self.max_total_bytes = max_total_bytes
         self.low_confidence_threshold = low_confidence_threshold
+        self.keep_models_loaded = keep_models_loaded
 
     def extract(self, request: EvaluationRequest) -> ExtractedDocument:
         try:
@@ -55,9 +57,8 @@ class EvaluationPipeline:
                 low_confidence_threshold=self.low_confidence_threshold,
             )
         finally:
-            close = getattr(self.recognizer, "close", None)
-            if callable(close):
-                close()
+            if not self.keep_models_loaded:
+                self._close_component(self.recognizer)
 
     def evaluate(
         self,
@@ -67,9 +68,18 @@ class EvaluationPipeline:
         try:
             return self._evaluate(request, extracted)
         finally:
-            close = getattr(self.evaluator, "close", None)
-            if callable(close):
-                close()
+            if not self.keep_models_loaded:
+                self._close_component(self.evaluator)
+
+    def close(self) -> None:
+        self._close_component(self.recognizer)
+        self._close_component(self.evaluator)
+
+    @staticmethod
+    def _close_component(component: object) -> None:
+        close = getattr(component, "close", None)
+        if callable(close):
+            close()
 
     def _evaluate(
         self,
